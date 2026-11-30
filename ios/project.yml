@@ -17,12 +17,17 @@ settings:
     CURRENT_PROJECT_VERSION: 1
     # Set your own team here or in Xcode (Signing & Capabilities).
     DEVELOPMENT_TEAM: ""
-    MARKETING_VERSION: 0.1.0
+    MARKETING_VERSION: 1.0.1
     SWIFT_STRICT_CONCURRENCY: complete
     SWIFT_VERSION: "6.0"
     TARGETED_DEVICE_FAMILY: "1,2"
 
 packages:
+  # MoonKit draws screens written in Luau (SheprdRemote/Luau, Luau/). The
+  # app links MoonKit and MoonUI only, never MoonLive: tools/luau_store_audit.sh.
+  MoonKit:
+    url: https://github.com/moonframehq/moonswift
+    revision: 66bbde39e8ef4a07dbdf074cd027fd9d0650961d
   SheprdRemoteCore:
     path: SheprdRemoteCore
 
@@ -33,10 +38,20 @@ targets:
     sources:
       - SheprdRemote
       - Shared
+      # Bundled as is, folders kept: Luau/pull-requests/main.luau.
+      - path: Luau
+        type: folder
     dependencies:
+      - package: MoonKit
+        product: MoonKit
+      - package: MoonKit
+        product: MoonUI
       - package: SheprdRemoteCore
-      # The modules only the app links: GitHub, nearby pairing, relays,
-      # terminal input, and voice commands. The extensions need Core alone.
+      # The modules only the app links: the fleet log, GitHub, nearby
+      # pairing, relays, terminal input, and voice commands. The extensions
+      # need Core alone.
+      - package: SheprdRemoteCore
+        product: SheprdFleetLog
       - package: SheprdRemoteCore
         product: SheprdGitHub
       - package: SheprdRemoteCore
@@ -108,6 +123,11 @@ targets:
         com.apple.security.application-groups: [group.so.pen.herdr.remote]
         # Questions interrupt Focus, as a waiting agent should.
         com.apple.developer.usernotifications.time-sensitive: true
+        # The push relay takes App Attest's word that this is the real app.
+        # Development builds attest in development and use the sandbox push
+        # relay; TestFlight and App Store builds always attest in
+        # production, whatever this says.
+        com.apple.developer.devicecheck.appattest-environment: development
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: so.pen.herdr.remote
@@ -187,8 +207,10 @@ targets:
     platform: iOS
     sources:
       - SheprdRemoteNotifications
+      - path: Shared/AlertSweep.swift
       - path: Shared/NotifyKey.swift
       - path: Shared/NotificationCategories.swift
+      - path: Shared/PushRelaySetting.swift
     dependencies:
       - package: SheprdRemoteCore
     info:
@@ -202,14 +224,43 @@ targets:
         NSExtension:
           NSExtensionPointIdentifier: com.apple.usernotifications.service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
+        # YES once the filtering entitlement below is granted and added: a
+        # repeated alert is then dropped instead of replacing the first.
+        SheprdFiltersRepeats: $(SHEPRD_FILTERS_REPEATS)
     entitlements:
       path: SheprdRemoteNotifications/SheprdRemoteNotifications.entitlements
       properties:
         # The App Group is also the keychain group the alert key is in.
         com.apple.security.application-groups: [group.so.pen.herdr.remote]
+        # Requested from Apple (ios/README.md, Notification filtering); add
+        # `com.apple.developer.usernotifications.filtering: true` here and
+        # set SHEPRD_FILTERS_REPEATS to YES once it is granted. Signing
+        # fails while the provisioning profile lacks it.
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: so.pen.herdr.remote.notifications
+        SHEPRD_FILTERS_REPEATS: "NO"
+
+  SheprdRemoteTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [SheprdRemoteTests]
+    dependencies:
+      - target: SheprdRemote
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+
+  SheprdRemoteUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [SheprdRemoteUITests]
+    dependencies:
+      - target: SheprdRemote
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: SheprdRemote
 
   SheprdRemoteWidgets:
     type: app-extension
@@ -248,6 +299,8 @@ schemes:
     build:
       targets:
         SheprdRemote: all
+    test:
+      targets: [SheprdRemoteTests, SheprdRemoteUITests]
     run:
       config: Debug
     archive:

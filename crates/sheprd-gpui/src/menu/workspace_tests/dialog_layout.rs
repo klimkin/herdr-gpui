@@ -106,8 +106,8 @@ fn workspace_dialog_sections_and_buttons_stay_inside_the_panel(cx: &mut gpui::Te
             let cancel = cx.debug_bounds("dialog-cancel").unwrap();
             let submit = cx.debug_bounds("dialog-submit").unwrap();
             let error = cx.debug_bounds("dialog-error").unwrap();
-            // Only a creation waits on the daemon: a removal is queued and
-            // its dialog closes rather than reporting progress.
+            // Only a creation shows the waiting line; a removal still in
+            // flight shows its own bar (see worktree_delete_recovery).
             let waiting = (action == WorkspaceAction::NewWorktree)
                 .then(|| cx.debug_bounds("dialog-waiting").unwrap());
             // Creation drafts a branch and previews its checkout; deletion
@@ -159,11 +159,29 @@ fn workspace_dialog_sections_and_buttons_stay_inside_the_panel(cx: &mut gpui::Te
             assert_eq!(field.right(), subject.right());
             assert!(cancel.right() <= submit.left());
             assert!(submit.right() < panel.right());
-            assert!(error.bottom() <= cancel.top());
             // The checkout follows the branch it is derived from, and the
             // daemon's answer follows whichever one the dialog is about.
             assert!(field.bottom() <= subject.top() || field == subject);
             assert!(subject.bottom() <= error.top());
+            if let Some(waiting) = waiting {
+                let form = cx.debug_bounds("new-worktree-form").unwrap();
+                assert!(form.bottom() <= cancel.top());
+                if waiting.bottom() > form.bottom() {
+                    cx.simulate_event(gpui::ScrollEvent {
+                        position: form.center(),
+                        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), -panel.size.height)),
+                        ..Default::default()
+                    });
+                    cx.update(|window, cx| window.draw(cx).clear(cx));
+                }
+                let waiting = cx.debug_bounds("dialog-waiting").unwrap();
+                let error = cx.debug_bounds("dialog-error").unwrap();
+                assert!(form.top() <= error.top() && error.bottom() <= waiting.top());
+                assert!(waiting.bottom() <= form.bottom());
+                assert_eq!(cancel, cx.debug_bounds("dialog-cancel").unwrap());
+            } else {
+                assert!(error.bottom() <= cancel.top());
+            }
         }
     }
 }

@@ -1,16 +1,16 @@
-//! Pictures and diagrams in the entry list, drawn from textures the
-//! background prepared, and the agent message that holds diagrams.
+//! Pictures in the entry list, drawn from textures the background
+//! prepared, and the agent message that holds diagrams and pictures.
 
 use super::{
     super::{
-        prepared::Part,
+        prepared::{Part, Picture},
         selection::Region,
-        visual::{Shown, VisualId, Visuals},
+        visual::{Shown, Visuals},
     },
     layout::Voice,
 };
 use crate::i18n::{Localize, fl};
-use crate::{SheprdWindow, config::corners, release_notes};
+use crate::{SheprdWindow, config::corners};
 use gpui::{prelude::*, *};
 use sheprd_chat_protocol::{Author, EntryId};
 
@@ -24,7 +24,6 @@ const PENDING_HEIGHT: f32 = 48.;
 /// How a visual sits in its row.
 #[derive(Clone, Copy)]
 pub(super) enum Frame {
-    Diagram,
     Image,
     ToolImage,
 }
@@ -61,7 +60,7 @@ impl SheprdWindow {
                     target.set(bounds.into_iter().reduce(|all, part| all.union(&part)));
                 })
             })
-            .children(parts.iter().enumerate().map(|(index, part)| {
+            .children(parts.iter().enumerate().filter_map(|(index, part)| {
                 // Each part scopes its own links' element ids.
                 let part = match part {
                     Part::Text(lines) => self
@@ -72,10 +71,18 @@ impl SheprdWindow {
                             cx,
                         )
                         .into_any_element(),
+                    Part::Screen(_) if !self.config.chat.message_effects => return None,
                     Part::Rich(blocks) => {
                         match self.chat_text_scope(pane_id, entry, Region::Body(index)) {
                             Some(scope) => self
-                                .render_chat_rich(pane_id, blocks, visuals, &scope, voice, cx)
+                                .render_chat_rich(
+                                    (pane_id, crate::chat::view::rich::links::Mode::Configured),
+                                    blocks,
+                                    visuals,
+                                    &scope,
+                                    voice,
+                                    cx,
+                                )
                                 .into_any_element(),
                             None => div().into_any_element(),
                         }
@@ -98,21 +105,51 @@ impl SheprdWindow {
                     Part::Screen(effect) => self
                         .render_chat_screen_replay(pane_id, entry, *effect, cx)
                         .into_any_element(),
+                    Part::Interaction(parsed) => self
+                        .render_chat_interaction_chip(pane_id, entry, parsed, cx)
+                        .into_any_element(),
+                    Part::Cue(_) => return None,
                     Part::Widget(document) => self
                         .render_chat_widget(pane_id, entry, index, document, cx)
                         .into_any_element(),
-                    Part::Diagram(id, code) => {
-                        self.render_chat_diagram(pane_id, *id, code, visuals, cx)
-                    }
+                    Part::Diagram { chart, code } => self.render_chat_diagram(
+                        pane_id,
+                        crate::chat::page::PageKey { entry, part: index },
+                        chart,
+                        code,
+                        visuals,
+                        cx,
+                    ),
                     Part::Html { code } => {
                         self.render_chat_html(pane_id, entry, index, code, visuals, cx)
+                    }
+                    Part::File {
+                        id,
+                        blocks,
+                        destination,
+                    } => {
+                        let content =
+                            match self.chat_text_scope(pane_id, entry, Region::Body(index)) {
+                                Some(scope) => self
+                                    .render_chat_rich(
+                                        (pane_id, crate::chat::view::rich::links::Mode::Attachment),
+                                        blocks,
+                                        visuals,
+                                        &scope,
+                                        voice,
+                                        cx,
+                                    )
+                                    .into_any_element(),
+                                None => div().into_any_element(),
+                            };
+                        self.render_chat_file(pane_id, (*id, destination), content, visuals, cx)
                     }
                     Part::Picture { alt } => self.render_chat_picture_caption(alt),
                     Part::Remote { id, url, alt } => self.render_chat_remote_picture(
                         pane_id, entry, index, *id, url, alt, visuals, cx,
                     ),
                 };
-                div().id(("chat-part", index)).min_w_0().child(part)
+                Some(div().id(("chat-part", index)).min_w_0().child(part))
             }))
     }
 
@@ -121,7 +158,7 @@ impl SheprdWindow {
         &self,
         pane_id: &str,
         author: Author,
-        id: VisualId,
+        picture: Picture,
         visuals: &Visuals,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -130,39 +167,7 @@ impl SheprdWindow {
             Author::User => row.justify_end(),
             Author::Agent => row,
         };
-        row.child(self.render_chat_visual(pane_id, id, visuals, Frame::Image, cx))
-    }
-
-    fn render_chat_diagram(
-        &self,
-        pane_id: &str,
-        id: VisualId,
-        code: &[release_notes::Line],
-        visuals: &Visuals,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if let Shown::Failed(error) = visuals.shown(id) {
-            // The source stays readable when it cannot be drawn.
-            return div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(release_notes::render(
-                    "chat-diagram",
-                    code,
-                    &self.theme,
-                    &self.config.terminal,
-                ))
-                .child(
-                    div()
-                        .text_size(px((self.chat_text_size() - 2.).max(10.)))
-                        .text_color(rgb(self.theme.muted))
-                        .child(fl!("chat-visual-not-drawn", error = error.localize())),
-                )
-                .into_any_element();
-        }
-        self.render_chat_visual(pane_id, id, visuals, Frame::Diagram, cx)
-            .into_any_element()
+        row.child(self.render_chat_visual(pane_id, picture, visuals, Frame::Image, cx))
     }
 
     /// A visual at its own size, narrowed to fit, or a placeholder while it
@@ -170,14 +175,14 @@ impl SheprdWindow {
     pub(super) fn render_chat_visual(
         &self,
         pane_id: &str,
-        id: VisualId,
+        picture: Picture,
         visuals: &Visuals,
         frame: Frame,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = &self.theme;
         let widest = match frame {
-            Frame::Diagram | Frame::Image => IMAGE_WIDTH,
+            Frame::Image => IMAGE_WIDTH,
             Frame::ToolImage => TOOL_IMAGE_WIDTH,
         };
         let boxed = div()
@@ -188,35 +193,27 @@ impl SheprdWindow {
             .rounded(px(corners::CONTROL))
             .border_1()
             .border_color(rgb(theme.active));
-        match visuals.shown(id) {
+        match visuals.shown(picture.id) {
             Shown::Ready(drawn) => {
-                let widest = match frame {
-                    // A diagram is drawn at its natural size up to the row.
-                    Frame::Diagram => drawn.width,
-                    Frame::Image | Frame::ToolImage => widest,
-                };
                 let scale = (widest / drawn.width).min(1.);
                 let (width, height) = (drawn.width * scale, drawn.height * scale);
-                let picture = img(drawn.texture.clone())
+                let image = img(drawn.texture.clone())
                     .w(px(width))
                     .h(px(height))
                     .max_w_full()
                     .object_fit(ObjectFit::Contain);
                 let pane_id = pane_id.to_owned();
-                let boxed = boxed
+                boxed
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseUpEvent, window, cx| {
                             cx.stop_propagation();
-                            this.open_chat_viewer(&pane_id, id, window, cx);
+                            this.open_chat_viewer(&pane_id, picture, window, cx);
                         }),
-                    );
-                match frame {
-                    Frame::Diagram => boxed.p(px(8.)).bg(rgb(theme.background)).child(picture),
-                    Frame::Image | Frame::ToolImage => boxed.child(picture),
-                }
+                    )
+                    .child(image)
             }
             Shown::Pending => boxed
                 .w(px(widest.min(240.)))
@@ -227,10 +224,7 @@ impl SheprdWindow {
                 .bg(rgb(theme.surface))
                 .text_size(self.chat_small_text())
                 .text_color(rgb(theme.muted))
-                .child(match frame {
-                    Frame::Diagram => fl!("chat-visual-drawing"),
-                    Frame::Image | Frame::ToolImage => fl!("chat-visual-loading"),
-                }),
+                .child(fl!("chat-visual-loading")),
             Shown::Failed(error) => boxed
                 .px(px(8.))
                 .py(px(4.))

@@ -29,6 +29,7 @@ impl Localize for Error {
             Self::Handshake => fl!("error-chat-handshake"),
             Self::MirrorConfig => fl!("error-chat-mirror-config"),
             Self::NoEndpointDir => fl!("error-chat-no-endpoint-dir"),
+            Self::NoSharedLogin => fl!("error-chat-no-shared-login"),
             Self::NotAttached => fl!("error-chat-not-attached"),
             Self::Overflow => fl!("error-chat-overflow"),
             Self::Pasted(error) => error.localize(),
@@ -134,6 +135,7 @@ impl Localize for StartError {
                     agent = agent.display_name()
                 )
             }
+            Self::BriefRemote => fl!("error-chat-start-brief-remote"),
             Self::Disabled => fl!("error-chat-start-disabled"),
             Self::Line => fl!("error-chat-start-line"),
             Self::NotConnected => fl!("error-chat-start-not-connected"),
@@ -181,7 +183,6 @@ impl Localize for visual::Error {
             // keep-sorted start
             Self::Base64(_) => fl!("error-chat-visual-base64"),
             Self::Decode(_) => fl!("error-chat-visual-decode"),
-            Self::Diagram(_) => fl!("error-chat-visual-diagram"),
             Self::Fetch(_) => fl!("error-chat-visual-fetch"),
             // The formula renderer's own words.
             Self::Math(reason) => fl!("error-chat-visual-math", reason = reason.as_str()),
@@ -189,7 +190,7 @@ impl Localize for visual::Error {
             Self::MathParse(_) => fl!("error-chat-visual-math-parse"),
             Self::NotAnImage => fl!("error-chat-visual-not-an-image"),
             Self::Panicked => fl!("error-chat-visual-panicked"),
-            Self::Raster(_) => fl!("error-chat-visual-raster"),
+            Self::Thumbnail(_) => fl!("error-chat-visual-thumbnail"),
             // keep-sorted end
         }
     }
@@ -212,6 +213,11 @@ impl Localize for sheprd_chat_protocol::Rejection {
             Self::AgentUnavailable => fl!("error-chat-rejection-agent-unavailable"),
             Self::AgentFixed => fl!("error-chat-rejection-agent-fixed"),
             Self::AgentMissing => fl!("error-chat-rejection-agent-missing"),
+            Self::InvalidPullRequest => fl!("error-chat-rejection-invalid-pull-request"),
+            Self::TooManyPullRequests => fl!(
+                "error-chat-rejection-too-many-pull-requests",
+                count = sheprd_chat_protocol::MAX_PULL_REQUESTS
+            ),
             Self::TooManyAttachments => fl!(
                 "error-chat-rejection-too-many-attachments",
                 count = sheprd_chat_protocol::MAX_ATTACHMENTS
@@ -219,6 +225,10 @@ impl Localize for sheprd_chat_protocol::Rejection {
             Self::QueueFull => fl!("error-chat-rejection-queue-full"),
             Self::UnknownFile => fl!("error-chat-rejection-unknown-file"),
             Self::Unsupported => fl!("error-chat-rejection-unsupported"),
+            Self::Denied => fl!("error-chat-rejection-denied"),
+            Self::GuestOnly => fl!("error-chat-rejection-guest-only"),
+            Self::InvalidGuest => fl!("error-chat-rejection-invalid-guest"),
+            Self::HiddenText => fl!("error-chat-rejection-hidden-text"),
             Self::Other => fl!("error-chat-rejection-other"),
         }
     }

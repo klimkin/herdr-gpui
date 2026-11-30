@@ -30,6 +30,7 @@ fn kept(
             key: format!("{folder}/.git"),
             label: "tools".into(),
             linked: true,
+            root: String::new(),
         }),
     );
     let terminal = TerminalId::new("t-kept").unwrap();
@@ -73,6 +74,7 @@ fn kept_mute_uses_the_callers_scope_and_preserves_the_host_mute(cx: &mut gpui::T
             };
             assert_eq!(mute.muted, muted);
             assert_eq!(mute.workspace, "tools");
+            assert_eq!(mute.backend.as_deref(), Some("herdr-core"));
             assert_eq!(Mutes::of(cx).unwrap().kept(scope.as_str(), Scope::Workspace, &id), muted);
             assert!(!Mutes::of(cx).unwrap().kept("ssh:elsewhere", Scope::Workspace, &id));
         }
@@ -175,7 +177,7 @@ fn scripts_and_worktree_dialogs_refuse_a_callers_unselected_host(cx: &mut gpui::
                 assert!(view.worktree_script.is_none());
             }
             for dialog in [
-                worktrees::Dialog::Create(None),
+                worktrees::Dialog::Create(None, None),
                 worktrees::Dialog::Open,
                 worktrees::Dialog::Delete,
             ] {
@@ -204,7 +206,7 @@ fn kept_worktree_commands_open_confirmation_with_a_valid_branch_selection(
             let response = worktrees::dialog(
                 view,
                 &here,
-                worktrees::Dialog::Create(Some(branch.into())),
+                worktrees::Dialog::Create(Some(branch.into()), None),
                 window,
                 cx,
             );

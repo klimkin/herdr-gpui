@@ -8,10 +8,14 @@ import SwiftUI
 struct AgentMessageView: View {
     let id: EntryId
     let text: String
+    /// Pre-parsed message from `ChatRowCache` when available, avoiding a
+    /// second `AgentMessage.parse` pass.
+    var parsed: AgentMessage?
     @Environment(\.chatEffects) private var effects
+    @Environment(\.interactionReplies) private var replies
 
     var body: some View {
-        let message = AgentMessage.parse(text)
+        let message = parsed ?? AgentMessage.parse(text)
         let bubbles = bubbleOrders(message)
         VStack(alignment: .leading, spacing: 10) {
             ForEach(Array(message.parts.enumerated()), id: \.offset) { index, part in
@@ -23,10 +27,14 @@ struct AgentMessageView: View {
                     BubbleEffectView(
                         effect: effect,
                         since: effects?.ledger.bubbleSince(key),
-                        replay: effects.map { effects in { effects.replayBubble(key) } }
+                        replay: effects.map { effects in { effects.replayBubble(key, effect: effect) } }
                     ) {
                         MarkdownView(blocks: blocks)
                     }
+                case let .interaction(interaction):
+                    AgentInteractionCard(interaction: interaction, reply: replies[id])
+                case .cue:
+                    EmptyView()
                 }
             }
             if let screen = message.screen, let effects {

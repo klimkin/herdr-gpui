@@ -3,6 +3,7 @@ import SwiftUI
 
 /// What the app is creating, shown as a sheet over every tab.
 enum Creating: Identifiable, Hashable {
+    case project(device: String)
     /// A workspace, on `device` when the person came from that computer,
     /// as a new worktree of the checkout in `folder` when they came from
     /// its repository, in that repository's Herdr `session` when its
@@ -14,226 +15,9 @@ enum Creating: Identifiable, Hashable {
 
     var id: String {
         switch self {
+        case let .project(device): "project/\(device)"
         case let .workspace(device, folder, session): "workspace/\(device ?? "")/\(folder ?? "")/\(session ?? "")"
         case let .chat(device, workspace, _, _): "chat/\(device)/\(workspace)"
-        }
-    }
-}
-
-/// New workspace A: one form for the computer, the project, a new
-/// worktree with its branch, the agent, and an optional first prompt.
-struct NewWorkspaceSheet: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
-    @State private var device: String?
-    /// The computer was chosen for its load. It stays the one chosen, as
-    /// the desktop's ranking settles, so the form does not move under the
-    /// person with every sample.
-    @State private var automatic = false
-    @State private var options: NewOptions?
-    /// The computer `options` came from. The form reappears after the
-    /// folder picker, which restarts `load`; this keeps the chosen folder.
-    @State private var loadedFrom: String?
-    @State private var folder: String?
-    @State private var worktree = false
-    /// Proposed up front, as on the desktop, so Create needs no typing.
-    @State private var branch = NewWorkspaceRequest.proposedBranch()
-    @State private var agent = "claude"
-    @State private var prompt = ""
-    @State private var problem: String?
-    @State private var creating = false
-
-    /// The checkout the person came from, chosen once its computer's
-    /// folders load, unless they pick another computer.
-    private let preset: (device: String, folder: String)?
-    /// The checkout's Herdr session, which the workspace opens in while
-    /// the checkout stays the one chosen.
-    private let session: String?
-
-    init(device: String?, folder: String? = nil, session: String? = nil) {
-        _device = State(initialValue: device)
-        _worktree = State(initialValue: folder != nil)
-        preset = device.flatMap { device in folder.map { (device, $0) } }
-        self.session = session
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    Picker("Computer", selection: computerChoice) {
-                        if offersLeastBusy {
-                            Text(leastBusyName).tag(String?.none)
-                        }
-                        ForEach(model.fleet.machines) { machine in
-                            Text(model.displayName(machine.computer)).tag(Optional(machine.id))
-                        }
-                    }
-                    .pickerStyle(.menu)
-                } header: {
-                    Text("Computer")
-                } footer: {
-                    if automatic, let load = model.fleet.machines.first(where: { $0.id == device })?.home?.load {
-                        Text("Chosen for its room: \(load.spareCores, format: .number.precision(.fractionLength(0...1))) cores spare, \(load.memory)% memory in use.")
-                    }
-                }
-                Section("Project") {
-                    NavigationLink {
-                        FolderPicker(options: options, selection: $folder)
-                    } label: {
-                        if let folder {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(URL(filePath: folder).lastPathComponent).font(.headline)
-                                Text(folder).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
-                            }
-                        } else if options == nil, problem == nil {
-                            HStack { Text("Loading folders…").foregroundStyle(.secondary); Spacer(); ProgressView() }
-                        } else {
-                            Text("Choose a folder").foregroundStyle(.secondary)
-                        }
-                    }
-                    .disabled(options == nil)
-                    Toggle("New worktree", isOn: $worktree.animation())
-                    if worktree {
-                        TextField("Branch", text: $branch)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
-                            .font(.body.monospaced())
-                    }
-                }
-                Section("Agent") {
-                    AgentGrid(agents: options?.agents ?? [], selection: $agent)
-                    if let name = options?.agents.first(where: { $0.id == agent })?.name {
-                        StartChoiceRow(agent: name)
-                    }
-                }
-                Section {
-                    TextField("What should it do first? (optional)", text: $prompt, axis: .vertical).lineLimit(2...6)
-                } header: {
-                    Text("First prompt")
-                } footer: {
-                    if let problem { Text(problem).foregroundStyle(.red) }
-                }
-            }
-            .navigationTitle("New Workspace")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    if creating {
-                        ProgressView()
-                    } else {
-                        Button("Create") { create() }.disabled(!ready)
-                    }
-                }
-            }
-            .onAppear {
-                guard device == nil else { return }
-                let online = model.fleet.machines.filter { if case .online = $0.status { true } else { false } }
-                device = online.first { $0.id == model.recentDevice }?.id ?? online.first?.id
-            }
-            .task(id: device) { await load() }
-        }
-        .interactiveDismissDisabled(creating)
-    }
-
-    /// The online computers that can take a workspace, best first.
-    private var ranked: [Home.Candidate] {
-        let candidates = model.fleet.machines.compactMap { machine -> Home.Candidate? in
-            guard case .online = machine.status, let home = machine.home else { return nil }
-            return Home.Candidate(id: machine.id, label: model.displayName(machine.computer), home: home)
-        }
-        return Home.leastBusy(candidates, current: device, repository: repository)
-    }
-
-    /// The repository of the chosen folder, by the name every computer
-    /// knows it by, else the folder's own name.
-    private var repository: String? {
-        guard let folder else { return nil }
-        let homes = model.fleet.machines.lazy.compactMap(\.home)
-        return homes.compactMap { $0.workspaces.first { $0.cwd == folder }?.worktree?.label }.first
-            ?? URL(filePath: folder).lastPathComponent
-    }
-
-    /// One computer alone is no choice.
-    private var offersLeastBusy: Bool { ranked.count > 1 }
-
-    private var leastBusyName: String {
-        guard automatic, let machine = model.fleet.machines.first(where: { $0.id == device }) else { return "Least busy" }
-        return "Least busy: \(model.displayName(machine.computer))"
-    }
-
-    /// The picker's selection: a computer, or nil for the least busy one.
-    private var computerChoice: Binding<String?> {
-        Binding {
-            automatic && offersLeastBusy ? nil : device
-        } set: { choice in
-            automatic = choice == nil
-            if let chosen = choice ?? ranked.first?.id { device = chosen }
-        }
-    }
-
-    private var ready: Bool {
-        folder != nil && !agent.isEmpty && (!worktree || Self.plausibleBranch(branch))
-    }
-
-    /// The daemon checks the branch properly; this only catches typos
-    /// before the round trip.
-    static func plausibleBranch(_ name: String) -> Bool {
-        let name = name.trimmingCharacters(in: .whitespaces)
-        return !name.isEmpty && !name.contains(" ") && !name.contains("..") && !name.hasPrefix("-")
-    }
-
-    private func load() async {
-        // Choosing the computer here would change the task's id and
-        // cancel this load; `onAppear` chooses it first.
-        guard let device, device != loadedFrom else { return }
-        // Moving to another computer keeps the project when it has it;
-        // paths differ between computers.
-        let project = repository
-        let name = folder.map { URL(filePath: $0).lastPathComponent }
-        options = nil
-        folder = nil
-        problem = nil
-        do {
-            let loaded = try await model.fleet.call(device) { client, token in try await client.newOptions(bearer: token) }
-            options = loaded
-            loadedFrom = device
-            let home = model.fleet.machines.first { $0.id == device }?.home
-            let checkout = project.flatMap { home?.checkout(ofRepository: $0) }
-            folder = (preset?.device == device ? preset?.folder : nil)
-                ?? checkout.flatMap { loaded.folders.contains($0) ? $0 : nil }
-                ?? loaded.folders.first { URL(filePath: $0).lastPathComponent == name }
-                ?? loaded.recent.first
-            agent = loaded.agent(preferring: agent)?.id ?? ""
-        } catch where !Task.isCancelled {
-            problem = error.localizedDescription
-        } catch {}
-    }
-
-    private func create() {
-        guard let device, let folder else { return }
-        let title = options?.agents.first { $0.id == agent }?.name ?? "Chat"
-        let request = NewWorkspaceRequest(
-            cwd: folder,
-            branch: worktree ? branch.trimmingCharacters(in: .whitespaces) : "",
-            agent: agent,
-            prompt: prompt.trimmingCharacters(in: .whitespacesAndNewlines),
-            start: model.startChoice(for: title).start,
-            session: preset?.device == device && preset?.folder == folder ? session : nil
-        )
-        creating = true
-        Task {
-            defer { creating = false }
-            do {
-                let created = try await model.fleet.call(device) { client, token in
-                    try await client.createWorkspace(request, bearer: token)
-                }
-                model.recentAgent = request.agent
-                dismiss()
-                model.opened(created, prompt: request.prompt, start: request.start, device: device, title: title)
-            } catch {
-                problem = error.localizedDescription
-            }
         }
     }
 }
@@ -268,13 +52,14 @@ struct NewChatSheet: View {
                     }
                 }
                 Section {
-                    TextField("What should it do first? (optional)", text: $prompt, axis: .vertical).lineLimit(2...6)
+                    FirstPromptField(prompt: $prompt)
                 } header: {
                     Text("First prompt")
                 } footer: {
                     if let problem { Text(problem).foregroundStyle(.red) }
                 }
             }
+            .followsFirstPrompt(prompt)
             .navigationTitle("New Chat in \(label)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -350,7 +135,7 @@ struct AgentGrid: View {
             }
         }
         .padding(.vertical, 4)
-        .sensoryFeedback(.selection, trigger: selection)
+        .haptic(.selection, trigger: selection)
     }
 }
 
@@ -438,4 +223,32 @@ extension AppModel {
 
     /// Said when a chat may be in another mode than the one the person saw.
     static let startMissed = "The chat may not have the mode or auto-accept you picked. Check them in its Session sheet."
+}
+
+/// The first prompt of a new workspace or chat: the form's last row, which
+/// grows with what is typed.
+struct FirstPromptField: View {
+    /// The row the form scrolls to as the field grows.
+    static let id = "first-prompt"
+
+    @Binding var prompt: String
+
+    var body: some View {
+        TextField("What should it do first? (optional)", text: $prompt, axis: .vertical)
+            .lineLimit(2...6)
+            .id(Self.id)
+    }
+}
+
+extension View {
+    /// Keeps the first prompt's row in view as it grows: a form does not
+    /// scroll a growing field out from under the keyboard by itself, so its
+    /// new lines were typed out of sight.
+    func followsFirstPrompt(_ prompt: String) -> some View {
+        ScrollViewReader { proxy in
+            onChange(of: prompt) {
+                proxy.scrollTo(FirstPromptField.id, anchor: .bottom)
+            }
+        }
+    }
 }

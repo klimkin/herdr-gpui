@@ -116,8 +116,21 @@ extension View {
     }
 }
 
+private struct AgentLabels: View {
+    let tags: [String]
+
+    var body: some View {
+        if !tags.isEmpty {
+            PillFlow(spacing: 4) {
+                ForEach(tags, id: \.self) { TagPill(tag: $0) }
+            }
+        }
+    }
+}
+
 struct ChatRowLabel: View {
-    @AppStorage(RowLines.key) private var lines = RowLines.choices.lowerBound
+    @AppStorage(RowLines.key) private var lines = RowLines.detailDefault
+    @AppStorage(RowLines.titleKey) private var titleLines = RowLines.titleDefault
     var item: ChatItem
     var showsComputer = true
     /// Off on the workspace's own screen, which names it already.
@@ -135,7 +148,8 @@ struct ChatRowLabel: View {
                 .statusBadge(StatusMark(status: item.chat.status, asking: item.question != nil))
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(title).lineLimit(1)
+                    Text(title).lineLimit(RowLines.clamped(titleLines))
+                        .fontWeight(item.unread ? .semibold : nil)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if item.drafted {
                         Image(systemName: "pencil.circle.fill")
@@ -147,19 +161,22 @@ struct ChatRowLabel: View {
                             .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
                             .fixedSize()
                     } else if !item.needsYou, let date = item.lastAnswer {
-                        LastAnswer(date: date)
+                        LastAnswer(date: date, unread: item.unread)
                     }
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    detail.font(.subheadline).foregroundStyle(.secondary).lineLimit(RowLines.clamped(lines))
+                    detail.font(.subheadline).foregroundStyle(item.unread ? .primary : .secondary).lineLimit(RowLines.clamped(lines))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .accessibilityValue(showsWorkspace && !showsPullRequest && item.workspace.merged ? "Pull request merged" : "")
                     // Its workspace's pull request, colored by state, says at a
                     // glance whether the agent's work is ready or failing.
                     if showsPullRequest { WorkspacePullRequestBadge(workspace: item.workspace).fixedSize() }
                 }
+                AgentLabels(tags: item.workspace.rowLabels(agent: item.chat.labels))
             }
         }
+        // In the row's leading margin, so read and unread rows line up.
+        .overlay(alignment: .leading) { UnreadDot(unread: item.unread).offset(x: -15) }
     }
 
     /// The chat's title, else its first prompt, else its agent's name, so a
@@ -238,8 +255,12 @@ enum RowPlace {
 }
 
 /// A terminal tab with an agent in it, such as `claude` run in a shell,
-/// drawn like a chat row; it opens the terminal.
+/// drawn like a chat row; it opens the terminal. A terminal glyph starts its
+/// detail line, so it reads apart from a chat, and what its screen last
+/// showed follows where it runs.
 struct AgentTerminalRowLabel: View {
+    @AppStorage(RowLines.key) private var lines = RowLines.detailDefault
+    @AppStorage(RowLines.titleKey) private var titleLines = RowLines.titleDefault
     var item: TerminalItem
     var showsComputer = true
     /// Off on the workspace's own screen, which shows the tab's name
@@ -256,25 +277,35 @@ struct AgentTerminalRowLabel: View {
                 .statusBadge(StatusMark(status: item.agent?.status ?? .unknown))
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(item.title).lineLimit(1)
+                    Text(item.title).lineLimit(RowLines.clamped(titleLines))
+                        .fontWeight(item.unread ? .semibold : nil)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    if !item.needsYou, !item.working, let date = item.changed { LastAnswer(date: date) }
+                    if !item.needsYou, !item.working, let date = item.changed { LastAnswer(date: date, unread: item.unread) }
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(place)
-                        .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    Text("\(Image(systemName: "apple.terminal")) \(detail)")
+                        .font(.subheadline).foregroundStyle(.secondary).lineLimit(RowLines.clamped(lines))
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityLabel(Text("Terminal: \(detail)"))
                         .accessibilityValue(showsWorkspace && !showsPullRequest && item.workspace.merged ? "Pull request merged" : "")
                     if showsPullRequest { WorkspacePullRequestBadge(workspace: item.workspace).fixedSize() }
                 }
+                AgentLabels(tags: item.workspace.rowLabels(agent: item.agent?.labels))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .overlay(alignment: .leading) { UnreadDot(unread: item.unread).offset(x: -15) }
     }
 
-    private var place: AttributedString {
-        guard showsWorkspace else { return AttributedString(tabName) }
-        return RowPlace.line([showsComputer ? AttributedString(item.computer.name) : nil, RowPlace.name(of: item.workspace)])
+    private var detail: AttributedString {
+        let preview = (item.terminal.agent?.preview?.trimmingCharacters(in: .whitespacesAndNewlines))
+            .flatMap { $0.isEmpty ? nil : AttributedString($0) }
+        guard showsWorkspace else { return RowPlace.line([AttributedString(tabName), preview]) }
+        return RowPlace.line([
+            showsComputer ? AttributedString(item.computer.name) : nil,
+            RowPlace.name(of: item.workspace),
+            preview,
+        ])
     }
 
     /// The tab's name, unless Sheprd only numbered it or it repeats the
@@ -291,11 +322,14 @@ struct AgentTerminalRowLabel: View {
 /// "3h", a weekday within the week, then the date.
 struct LastAnswer: View {
     let date: Date
+    /// The reply is unread, so the time is in the tint, as Mail shows it.
+    var unread = false
 
     var body: some View {
         TimelineView(.everyMinute) { context in
             Text(Self.label(date, now: context.date))
-                .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                .font(.footnote.monospacedDigit().weight(unread ? .semibold : .regular))
+                .foregroundStyle(unread ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
                 .fixedSize()
                 .accessibilityLabel("Last answered \(date.formatted(.relative(presentation: .named)))")
         }
@@ -311,7 +345,8 @@ struct LastAnswer: View {
     }
 }
 
-/// A question with its options as buttons, answered in place.
+/// A question with its options as buttons, answered in place. Its title and
+/// question open the chat, to read what the question refers to.
 struct AnswerCard: View {
     @Environment(AppModel.self) private var model
     var item: ChatItem
@@ -321,14 +356,24 @@ struct AnswerCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                AgentIcon(agent: item.chat.agent, size: 24)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(item.chat.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                    Text("\(item.computer.name) · \(item.workspace.label)").font(.caption).foregroundStyle(.secondary)
+            NavigationLink(value: Route.chat(item.key, title: item.chat.title)) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        AgentIcon(agent: item.chat.agent, size: 24)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(item.chat.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                            Text("\(item.computer.name) · \(item.workspace.label)").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    AgentLabels(tags: item.workspace.rowLabels(agent: item.chat.labels))
+                    Text(question.title)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(.rect)
             }
-            Text(question.title)
+            .buttonStyle(.plain)
+            .navigationLinkIndicatorVisibility(.hidden)
+            .accessibilityHint("Opens the chat")
             // Permissions fit on one row; a question's answers get a row each.
             let compact = question.options.allSatisfy { $0.kind != .other } && question.options.count <= 4
             if compact {
@@ -362,6 +407,7 @@ struct AnswerCard: View {
                 sending = false
                 return
             }
+            Feedback.shared.touch(.send)
             problem = await model.fleet.send(.answer(permission: question.id, option: option.id), to: item.key)
             sending = false
         }

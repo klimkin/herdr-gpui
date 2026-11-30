@@ -2,12 +2,14 @@
 
 use super::*;
 
+mod briefs;
 mod choose;
 mod connect;
 mod mirror;
 mod restore;
 mod session_helpers;
 mod t3;
+mod traces;
 mod transcripts;
 
 fn args(list: &[&str]) -> Vec<OsString> {
@@ -118,6 +120,34 @@ fn non_utf8_paths_are_accepted_where_paths_go() {
 }
 
 #[test]
+fn thread_keeps_a_continued_session_in_its_thread() {
+    let id = sheprd_chat_protocol::thread::ThreadId::random();
+    let options = run(&["--resume", "abc", "--thread", &id.to_string(), "claude"]);
+    assert_eq!(options.thread, Some(id));
+    assert_eq!(run(&["claude"]).thread, None);
+    assert_eq!(
+        parse(args(&["--resume", "abc", "--thread", "nope", "claude"])),
+        Err(Error::InvalidThread("nope".to_owned()))
+    );
+    // Until a thread can be continued without its session, it takes one.
+    assert_eq!(
+        parse(args(&["--thread", &id.to_string(), "claude"])),
+        Err(Error::ThreadWithoutLoad)
+    );
+    assert_eq!(
+        parse(args(&[
+            "--resume",
+            "abc",
+            "--thread",
+            &id.to_string(),
+            "--",
+            "my-agent"
+        ])),
+        Err(Error::ThreadWithoutLoad)
+    );
+}
+
+#[test]
 fn resume_loads_a_session_and_requires_it() {
     let options = run(&["--resume", "abc", "--acp", "claude"]);
     assert_eq!(options.load.as_deref(), Some("abc"));
@@ -129,4 +159,46 @@ fn resume_loads_a_session_and_requires_it() {
         parse(args(&["claude", "--resume"])),
         Err(Error::MissingValue("--resume"))
     );
+}
+
+#[test]
+fn mcp_servers_given_to_the_agent() {
+    let diagrams =
+        r#"{"name": "diagrams", "command": "/bin/moonframe", "args": ["mcp"], "env": []}"#;
+    let notes = r#"{"name": "notes", "command": "/bin/notes", "args": [], "env": []}"#;
+    let options = run(&[
+        "--headless",
+        "--mcp-server",
+        diagrams,
+        "--mcp-server",
+        notes,
+        "--choose",
+        "claude",
+    ]);
+    let names: Vec<&str> = options
+        .mcp_servers
+        .iter()
+        .map(|server| server.name.as_str())
+        .collect();
+    assert_eq!(names, ["diagrams", "notes"]);
+    assert_eq!(options.mcp_servers[0].args, ["mcp"]);
+    assert_eq!(
+        parse(args(&[
+            "--mcp-server",
+            diagrams,
+            "--mcp-server",
+            diagrams,
+            "claude"
+        ])),
+        Err(Error::DuplicateMcpServer("diagrams".to_owned()))
+    );
+    assert_eq!(
+        parse(args(&["claude", "--mcp-server"])),
+        Err(Error::MissingValue("--mcp-server"))
+    );
+    assert!(matches!(
+        parse(args(&["--mcp-server", "{}", "claude"])),
+        Err(Error::InvalidMcpServer(_))
+    ));
+    assert!(HELP.contains("--mcp-server JSON"));
 }

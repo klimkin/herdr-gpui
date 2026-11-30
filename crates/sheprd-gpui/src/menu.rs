@@ -15,6 +15,7 @@ mod colors;
 pub(crate) mod devices;
 mod fan_out;
 mod git;
+mod git_restack;
 mod github;
 pub(crate) mod gitlab;
 mod mute;
@@ -26,6 +27,7 @@ mod page_title;
 mod port_signal;
 mod pr;
 mod pr_actions;
+mod pr_queue;
 mod sessions;
 mod settings;
 mod shortcut_editor;
@@ -37,11 +39,14 @@ mod version_mismatch;
 mod whats_new;
 mod workspace;
 mod workspace_close;
+pub(crate) mod worktree_backend;
 mod worktree_note;
 mod worktree_open;
 mod worktree_render;
 mod worktree_shortcut;
 mod worktree_source;
+#[cfg(test)]
+pub(crate) use worktree_source::Note;
 
 #[cfg(test)]
 mod announcement_tests;
@@ -60,11 +65,14 @@ mod worktree_open_tests;
 #[cfg(test)]
 mod worktree_tests;
 
+#[cfg(test)]
+pub(crate) use github::AdditionalAccount;
 #[cfg(any(windows, test, feature = "integration-test"))]
 pub(crate) use state::Cover;
 pub(crate) use {
     colors::{accent, danger, online, teleported, tint},
     page::{Page, WorkspaceAction},
+    pr::snapshot_workspace_input,
     state::{MenuState, Removal},
     version_mismatch::Notice as VersionNotice,
     workspace::{KeptDone, remove_kept_checkout_on},
@@ -73,9 +81,10 @@ pub(crate) use {
 };
 
 use crate::direction::Logical;
-pub(crate) use devices::{DeviceScope, SettingsHint, enter as enter_key};
+pub(crate) use devices::{DeviceScope, LineAction, SettingsHint, enter as enter_key};
 pub(crate) use overview_reply::open_overview_reply;
 use page::WorkspaceMenuAction;
+pub(crate) use pr_queue::PrChange;
 use state::Submission;
 use workspace::WorkspaceTarget;
 

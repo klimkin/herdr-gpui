@@ -487,6 +487,14 @@ impl SheprdWindow {
                 self.open_px0(None, window, cx);
                 return;
             }
+            Command::OpenMachine => {
+                self.open_some_machine(window, cx);
+                return;
+            }
+            Command::NewMachine => {
+                self.offer_new_machine(cx);
+                return;
+            }
             Command::RemotePair => {
                 self.open_remote_pairing(window, cx);
                 return;
@@ -531,6 +539,10 @@ impl SheprdWindow {
                     WorktreeShortcut::Remove
                 };
                 self.open_worktree_shortcut(shortcut, window, cx);
+                return;
+            }
+            Command::RemoveMergedWorktrees => {
+                self.open_merged_sweep(window, cx);
                 return;
             }
             Command::WorktreeNotes => {
@@ -670,8 +682,15 @@ impl SheprdWindow {
                 self.clear_all_notifications(window, cx);
                 return;
             }
+            Command::NewTmuxTerminal => {
+                #[cfg(feature = "tmux")]
+                self.new_provider_terminal(Some(crate::config::TerminalBackend::Tmux), window, cx);
+                #[cfg(not(feature = "tmux"))]
+                self.show_flash(Flash::warning(fl!("core-terminals-tmux-disabled")), cx);
+                return;
+            }
             Command::NewCoreTerminal => {
-                self.new_core_terminal(window, cx);
+                self.new_provider_terminal(Some(crate::config::TerminalBackend::Core), window, cx);
                 return;
             }
             // A herdr-core pane with the keyboard mirrors itself above.
@@ -846,7 +865,7 @@ impl SheprdWindow {
         if agents {
             return self.step_agents(command, window, cx);
         }
-        let workspaces = self.sidebar_workspaces();
+        let workspaces = self.sidebar_workspaces(cx);
         let rows: Vec<(usize, &str)> = workspaces
             .iter()
             .map(|(host, id)| (*host, id.as_str()))
@@ -863,13 +882,8 @@ impl SheprdWindow {
             return false;
         };
         let id = id.to_owned();
-        let target = NavigationTarget::Workspace(id.as_str());
-        if host == selected {
-            self.navigate(target, cx);
-        } else {
-            let endpoint = self.endpoints[host].id.clone();
-            self.navigate_endpoint(&endpoint, target, cx);
-        }
+        let endpoint = self.endpoints[host].id.clone();
+        self.activate_sidebar_workspace(&endpoint, &id, window, cx);
         false
     }
 

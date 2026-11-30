@@ -1,14 +1,27 @@
 //! Notifications for the native app, sealed to the device
 //! (`docs/ios-app-plan.md`, "Notifications, exactly"). APNs sees only a
-//! cover ("Sheprd", "New activity") and the chat's pane as the thread; the
-//! app's Notification Service Extension opens `sealed` and shows what is
-//! inside, with answer buttons for a permission request. The badge travels
-//! sealed too: it is this computer's count, and a phone paired with several
-//! shows their sum, so APNs must not set it alone.
+//! cover ("Sheprd", "New activity"), a thread and a collapse id; the app's
+//! Notification Service Extension opens `sealed` and shows what is inside,
+//! with answer buttons for a permission request. The badge travels sealed
+//! too: it is this computer's count, and a phone paired with several shows
+//! their sum, so APNs must not set it alone.
+//!
+//! Pane ids are unique only on one computer, so the thread and the collapse
+//! id both start with a [`scope`] for the pairing: two computers' `w1:p2`
+//! never replace or group with each other, while a newer push for one chat
+//! still replaces its older one. The scope is a digest of the notify key
+//! the phone gave this computer, which is its own for every computer, and
+//! not the computer's fingerprint: APNs and the push relay must not learn a
+//! name for the computer, nor tie one computer's pushes to two phones. The
+//! extension names the thread itself from the sealed `computer`
+//! (`AlertKeys.thread`). The outer thread groups only what iOS shows without
+//! running the extension, as when it runs out of time; a push the extension
+//! cannot open becomes a fresh cover with no thread, by design, so nothing
+//! of the push survives.
 //!
 //! ```json
 //! { "aps": { "alert": { "title": "Sheprd", "body": "New activity" },
-//!            "mutable-content": 1, "thread-id": "w1:p2",
+//!            "mutable-content": 1, "thread-id": "1f0c9a7e2b4d6e81/w1:p2",
 //!            "interruption-level": "time-sensitive", "sound": "default" },
 //!   "sealed": "BASE64URL" }
 //! ```
@@ -18,10 +31,12 @@
 //! sealed `clear` tells the app to remove the chat's notifications.
 
 use super::{Error, Priority, Push, PushType, Result, payload::MAX_PAYLOAD};
-use crate::push::{Kind, Notification};
+use crate::push::{EventId, Kind, Notification};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use p256::PublicKey;
 use serde::{Deserialize, Serialize};
-use sheprd_chat_protocol::PermissionOption;
+use sha2::{Digest as _, Sha256};
+use sheprd_chat_protocol::{PermissionOption, PullRequest, Question};
 
 /// The sealed format's version.
 pub(crate) const VERSION: u32 = 1;
@@ -29,9 +44,15 @@ pub(crate) const VERSION: u32 = 1;
 pub(crate) const MAX_OPTIONS: usize = 4;
 /// The longest `apns-collapse-id` APNs accepts, in bytes.
 const MAX_COLLAPSE_ID: usize = 64;
+/// Hex digits of a [`scope`]: 64 bits, which no two of one phone's
+/// computers share.
+const SCOPE_DIGITS: usize = 16;
+/// What a scope's digest starts with, so it is never another digest of the
+/// same key.
+const SCOPE_INFO: &[u8] = b"sheprd-alert-scope-v1";
 /// What APNs and a phone whose extension cannot open the payload show.
-const COVER_TITLE: &str = "Sheprd";
-const COVER_BODY: &str = "New activity";
+pub(super) const COVER_TITLE: &str = "Sheprd";
+pub(super) const COVER_BODY: &str = "New activity";
 
 /// What the app's extension opens. Field order is the wire order.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -51,13 +72,59 @@ pub(crate) struct Sealed {
     /// The permission request a question is, for its answer buttons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) permission: Option<SealedPermission>,
+    /// The agent asked for attention with `::wizz`: the phone plays its
+    /// buzz. Left out otherwise, as older phones expect.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) wizz: bool,
+    /// A test push's id, which the phone's extension records on arrival
+    /// so the app can show it came. Left out of every other push.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) test: Option<String>,
+    /// The notification decision's id ([`EventId`]), the same in every
+    /// copy of it: the phone's extension shows one it already showed only
+    /// in place of the first, silently. Older daemons leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) event: Option<String>,
+    /// Where the chat is, `workspace · title`, which the phone shows
+    /// under the title. Older daemons put it in `body` instead.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) subtitle: String,
+    /// The GitHub pull request a finished turn created or pushed to,
+    /// `https://github.com/OWNER/REPO/pull/N`, which the phone offers to
+    /// open. Left out otherwise, and dropped before the payload fails to fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pr: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SealedPermission {
     pub(crate) id: u64,
-    /// At most [`MAX_OPTIONS`], in the agent's order.
+    /// Options for the permission request. The notification's action
+    /// buttons use at most [`MAX_OPTIONS`]; the rest travel when preview
+    /// data fits so tapping the alert shows the full question at once.
     pub(crate) options: Vec<PermissionOption>,
+    /// The full permission title, so tapping the alert shows the question
+    /// at once without waiting for the chat to load. Omitted under generic
+    /// privacy, or dropped before the push fails to fit.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) title: String,
+    /// The structured question with choices, when the agent asked one.
+    /// Omitted under generic privacy, or dropped before the push fails to fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) question: Option<Question>,
+}
+
+impl SealedPermission {
+    /// Drops the full question data used for instant display on tap, keeping
+    /// the id and first [`MAX_OPTIONS`] action buttons.
+    fn drop_preview(&mut self) -> bool {
+        let had =
+            !self.title.is_empty() || self.question.is_some() || self.options.len() > MAX_OPTIONS;
+        self.title.clear();
+        self.question = None;
+        self.options.truncate(MAX_OPTIONS);
+        had
+    }
 }
 
 impl Sealed {
@@ -73,20 +140,74 @@ impl Sealed {
             title: notification.title.clone(),
             body: notification.body.clone(),
             badge,
-            permission: notification
-                .permission
-                .as_ref()
-                .map(|permission| SealedPermission {
-                    id: permission.id.0,
-                    options: permission
+            permission: notification.permission.as_ref().map(|permission| {
+                let has_preview = !permission.title.is_empty() || permission.question.is_some();
+                let options = if has_preview {
+                    permission.options.clone()
+                } else {
+                    permission
                         .options
                         .iter()
                         .take(MAX_OPTIONS)
                         .cloned()
-                        .collect(),
-                }),
+                        .collect()
+                };
+                SealedPermission {
+                    id: permission.id.0,
+                    options,
+                    title: permission.title.clone(),
+                    question: permission.question.clone(),
+                }
+            }),
+            wizz: notification.wizz,
+            test: None,
+            event: Some(notification.event.as_str().to_owned()),
+            subtitle: notification.subtitle.clone(),
+            pr: notification.pr.clone().filter(|url| pull_request_url(url)),
         }
     }
+
+    /// The test push `id` the phone asked for, from the computer named
+    /// `name` whose fingerprint is `computer`. It carries the computer's
+    /// real badge, since the phone takes every alert's count as current.
+    pub(crate) fn test(id: String, computer: String, name: &str, badge: u32) -> Self {
+        Self {
+            v: VERSION,
+            kind: Kind::Test,
+            clear: false,
+            computer,
+            pane: TEST_PANE.to_owned(),
+            title: "Test push".to_owned(),
+            body: format!("From {name}: notifications from this computer reach this phone."),
+            badge,
+            permission: None,
+            wizz: false,
+            test: Some(id),
+            event: Some(EventId::new().as_str().to_owned()),
+            subtitle: String::new(),
+            pr: None,
+        }
+    }
+}
+
+/// Whether `url` is a GitHub pull request's address as the chat protocol
+/// writes it, and nothing more.
+fn pull_request_url(url: &str) -> bool {
+    PullRequest::parse(url).is_some_and(|pull| pull.url == url)
+}
+
+/// The thread test pushes share, which names no chat.
+pub(crate) const TEST_PANE: &str = "test";
+/// The longest test id a phone may send.
+pub(crate) const MAX_TEST_ID: usize = 64;
+
+/// Whether `id` can be a test push's id: 1 to [`MAX_TEST_ID`] letters,
+/// digits, or dashes, as a UUID is.
+pub(crate) fn valid_test_id(id: &str) -> bool {
+    (1..=MAX_TEST_ID).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 #[derive(Serialize)]
@@ -117,21 +238,24 @@ struct Cover {
     body: &'static str,
 }
 
-/// The push for `sealed`, sealed by `seal`, under `tag` as its collapse
-/// id. The body is shortened until the payload fits APNs's 4 KB.
+/// The push for `sealed`, sealed by `seal`, collapsing under `tag` in
+/// `scope` ([`collapse_id`]). The body is shortened until the payload fits APNs's 4 KB.
 pub(crate) fn push(
     mut sealed: Sealed,
+    scope: &str,
     tag: &str,
     seal: impl Fn(&[u8]) -> Result<Vec<u8>>,
 ) -> Result<Push> {
     loop {
-        let body = outer(&sealed, &seal)?;
+        let body = outer(&sealed, scope, &seal)?;
         if body.len() <= MAX_PAYLOAD {
-            let question = sealed.kind.asks() && !sealed.clear;
+            // A test is waited for on the phone, so it may not wait either.
+            let urgent =
+                (sealed.kind.asks() || sealed.wizz || sealed.kind == Kind::Test) && !sealed.clear;
             return Ok(Push {
                 body,
-                collapse_id: Some(collapse_id(tag)),
-                priority: if question {
+                collapse_id: Some(collapse_id(scope, tag)),
+                priority: if urgent {
                     Priority::High
                 } else {
                     Priority::Low
@@ -143,19 +267,41 @@ pub(crate) fn push(
                 },
             });
         }
-        if sealed.body.is_empty() {
-            return Err(Error::PayloadTooLarge { len: body.len() });
-        }
         // Base64 grows the sealed bytes by a third, so the plaintext must
         // lose three quarters of the excess.
         let excess = (body.len() - MAX_PAYLOAD).div_ceil(4) * 3;
-        sealed.body = shorten(&sealed.body, excess);
+        let shorter = shorten(&sealed.body, excess);
+        // Optional extras (the instant question preview or Open PR action)
+        // go before the notification's own body is erased.
+        if shorter.is_empty() && drop_extras(&mut sealed) {
+            continue;
+        }
+        if sealed.body.is_empty() {
+            return Err(Error::PayloadTooLarge { len: body.len() });
+        }
+        sealed.body = shorter;
     }
 }
 
+/// Drops optional fields that enhance tapping the push without being needed
+/// for the alert itself, returning whether anything was removed.
+fn drop_extras(sealed: &mut Sealed) -> bool {
+    if let Some(permission) = &mut sealed.permission
+        && permission.drop_preview()
+    {
+        return true;
+    }
+    sealed.pr.take().is_some()
+}
+
 /// The outer JSON for `sealed`.
-fn outer(sealed: &Sealed, seal: &impl Fn(&[u8]) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+fn outer(
+    sealed: &Sealed,
+    scope: &str,
+    seal: &impl Fn(&[u8]) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
     let plaintext = serde_json::to_vec(sealed)?;
+    let thread = thread_id(scope, &sealed.pane);
     let aps = if sealed.clear {
         Aps {
             alert: None,
@@ -173,8 +319,8 @@ fn outer(sealed: &Sealed, seal: &impl Fn(&[u8]) -> Result<Vec<u8>>) -> Result<Ve
             }),
             mutable_content: Some(1),
             content_available: None,
-            thread_id: Some(&sealed.pane),
-            interruption_level: Some(if sealed.kind.asks() {
+            thread_id: Some(&thread),
+            interruption_level: Some(if sealed.kind.asks() || sealed.wizz {
                 "time-sensitive"
             } else {
                 "active"
@@ -205,11 +351,51 @@ fn shorten(text: &str, drop: usize) -> String {
     format!("{}{ELLIPSIS}", &base[..end])
 }
 
-/// `tag` cut to APNs's limit on a character boundary.
-fn collapse_id(tag: &str) -> String {
-    let mut end = tag.len().min(MAX_COLLAPSE_ID);
-    while !tag.is_char_boundary(end) {
-        end -= 1;
+/// The only text a push for `pane` in `scope` under `tag` carries
+/// unsealed: the cover, the thread, how it interrupts, and the collapse id.
+/// A push through the relay may carry nothing else in the clear
+/// (`sheprd_apns::SealedPush`).
+pub(crate) fn clear(scope: &str, pane: &str, tag: &str) -> [String; 7] {
+    [
+        COVER_TITLE.to_owned(),
+        COVER_BODY.to_owned(),
+        thread_id(scope, pane),
+        "time-sensitive".to_owned(),
+        "active".to_owned(),
+        "default".to_owned(),
+        collapse_id(scope, tag),
+    ]
+}
+
+/// What a computer's alerts to one phone share in the clear, from `key`,
+/// the notify key the phone gave that computer: [`SCOPE_DIGITS`] hex digits
+/// of a digest, telling the phone's computers apart without naming any.
+pub(crate) fn scope(key: &PublicKey) -> String {
+    let mut hash = Sha256::new();
+    hash.update(SCOPE_INFO);
+    hash.update(key.to_sec1_bytes());
+    let digest = hash.finalize();
+    digest
+        .iter()
+        .take(SCOPE_DIGITS / 2)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The notification thread of `pane` in `scope`.
+pub(crate) fn thread_id(scope: &str, pane: &str) -> String {
+    format!("{scope}/{pane}")
+}
+
+/// The collapse id of `tag` in `scope`: the scope, a dash, and `tag`, or,
+/// when that passes APNs's 64 bytes, a digest of `tag` instead, so no two
+/// long tags share a cut-off prefix.
+pub(crate) fn collapse_id(scope: &str, tag: &str) -> String {
+    let id = format!("{scope}-{tag}");
+    if id.len() <= MAX_COLLAPSE_ID {
+        return id;
     }
-    tag[..end].to_owned()
+    let mut digest = URL_SAFE_NO_PAD.encode(Sha256::digest(tag.as_bytes()));
+    digest.truncate(MAX_COLLAPSE_ID.saturating_sub(scope.len() + 1));
+    format!("{scope}-{digest}")
 }

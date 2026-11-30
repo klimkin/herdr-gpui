@@ -7,7 +7,8 @@ import UIKit
 /// block. Blocks keep their positions as text streams in, so appended text
 /// grows the last block without reflowing the ones above it. Inline text
 /// is `InlineMarkdown`'s: `:big[…]` spans set their size, and only web
-/// links stay links (opening one asks first, see ChatScreen).
+/// links stay links (opening one asks first, see ChatScreen), besides
+/// `ScreenLink`s to a screen of the chat's computer.
 struct MarkdownView: View {
     let blocks: [MarkdownBlock]
 
@@ -48,11 +49,12 @@ struct BlockView: View {
                 ForEach(Array(items.enumerated()), id: \.offset) { index, item in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         marker(ordered: ordered, number: start + index, item: item)
-                        SizedMarkdown(text: item.text).textSelection(.enabled)
+                        SizedMarkdown(text: item.text)
                     }
                     .padding(.leading, CGFloat(item.depth) * 18)
                 }
             }
+            .textSelection(.enabled)
             .copyable(items.map(\.text).joined(separator: "\n"))
         case let .quote(text):
             HStack(spacing: 10) {
@@ -122,7 +124,7 @@ struct CodeBlock: View {
                 }
                 .font(.caption)
                 .labelStyle(.titleAndIcon)
-                .sensoryFeedback(.success, trigger: copied) { _, now in now }
+                .haptic(.success, trigger: copied) { _, now in now }
             }
             .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 4)
             ScrollView(.horizontal, showsIndicators: false) {

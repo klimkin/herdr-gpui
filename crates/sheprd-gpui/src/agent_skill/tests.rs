@@ -63,6 +63,8 @@ fn the_automations_skill_is_marked_and_names_its_commands() {
         "{} automation approve FILE",
         shell_word(app.to_str().unwrap())
     )));
+    assert!(text.contains("sheprd.caps {"));
+    assert!(text.contains("sheprd.at("));
     assert!(!text.contains("herdr-gpui automation"));
 }
 
@@ -132,10 +134,11 @@ fn description(skill: &str) -> &str {
 }
 
 #[test]
-fn the_skill_teaches_the_split_the_kit_and_page_results() {
+fn the_skill_teaches_background_previews_the_kit_and_page_results() {
     for taught in [
-        "A local file opens in a split next to your terminal",
-        "--tab",
+        "Files and web addresses open in a background tab",
+        "--beside",
+        "--focus",
         "/.herdr/kit.css",
         "HerdrKit.scenario(",
         "HerdrKit.variants(",

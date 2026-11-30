@@ -46,14 +46,20 @@ impl SheprdWindow {
                 else {
                     break;
                 };
-                if this
-                    .update_in(cx, |this, window, cx| {
-                        let retry = wake.take_deferred_inbox_read();
-                        this.tick(window, cx, tick == Tick::Connection || retry);
-                    })
-                    .is_err()
-                {
-                    break;
+                let updated = this.update_in(cx, |this, window, cx| {
+                    let retry = wake.take_deferred_inbox_read();
+                    this.tick(window, cx, tick == Tick::Connection || retry);
+                });
+                if updated.is_err() {
+                    // An update also fails while the window or app is busy, as
+                    // in a nested run loop: skip that tick, keep its inbox read
+                    // for the next one, and stop only once the view is gone.
+                    if this.upgrade().is_none() {
+                        break;
+                    }
+                    if tick == Tick::Connection {
+                        wake.defer_inbox_read();
+                    }
                 }
                 if tick == Tick::Maintenance {
                     deadline = Instant::now() + interval;

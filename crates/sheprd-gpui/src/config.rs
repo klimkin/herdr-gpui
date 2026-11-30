@@ -19,6 +19,7 @@ mod boxd;
 pub(crate) mod chat;
 mod cjk_fonts;
 mod cloud;
+mod code;
 mod coder;
 mod container;
 pub(crate) mod corners;
@@ -26,6 +27,7 @@ mod daemon;
 mod daytona;
 mod devices;
 mod diagnostic;
+mod edge_light;
 mod edit;
 mod error;
 pub(crate) mod favorite_themes;
@@ -37,6 +39,7 @@ mod github;
 mod herdr_2;
 mod keybindings;
 mod layout;
+mod machine;
 mod notifications;
 mod omarchy;
 mod opensandbox;
@@ -77,12 +80,15 @@ pub use agents_placement::AgentsPlacement;
 pub use backdrop::{Backdrop, Material};
 pub use chat::{ChatLauncher, ChatLayoutMode, HtmlRender};
 pub use cloud::CloudConfig;
+pub(crate) use code::CodeEdit;
+pub use code::{CodeConfig, CodeMode};
 #[cfg(test)]
 use daemon::MAX_DAEMON_CONFIG_BYTES;
 pub(crate) use daemon::daemon_config_path;
 use daemon::{Daemon, daemon_settings};
 use devices::MAX_DEVICES;
 pub(crate) use devices::{DeviceSettings, KeybindingSource};
+pub use edge_light::EdgeLight;
 pub(crate) use edit::{Layer, parse_value};
 pub(crate) use error::{Error, ThemeParseError};
 pub use features::{Feature, Features};
@@ -94,9 +100,10 @@ use fonts::FontSettings;
 pub use fonts::symbol_fallbacks;
 pub use fonts::{FONT_SIZE_RANGE, FONT_SIZE_STEP, FontConfig};
 pub(crate) use github::MAX_ACCOUNTS;
-pub use github::{GitHubAccount, GitHubConfig};
+pub use github::{EnterpriseAccount, GitHubAccount, GitHubConfig};
 pub(crate) use herdr_2::HERDR_2_SCROLLBACK;
 pub use layout::{Density, Layout, LayoutMode, Style};
+pub use machine::MachineConfig;
 pub(crate) use notifications::NotificationDelivery;
 pub use notifications::{
     BellConfig, ClipboardToast, ClipboardToastPosition, NotificationConfig, QuietHours, SoundConfig,
@@ -107,6 +114,7 @@ pub use padding::Padding;
 pub(crate) use padding::{Axis, MAX_PADDING, Side, Sides};
 pub use remote::RemoteConfig;
 use serde::Deserialize;
+pub use sheprd_backend::TerminalBackend;
 pub use sheprd_orchestrator::azure::Config as AzureDevOpsConfig;
 pub use sheprd_orchestrator::gitlab::Config as GitLabConfig;
 pub use sheprd_remote::config::AzureConfig;
@@ -205,6 +213,7 @@ pub struct Config {
     pub daytona: DaytonaConfig,
     /// Per saved device, by catalog profile ID.
     pub(crate) devices: BTreeMap<String, DeviceSettings>,
+    pub edge_light: EdgeLight,
     /// A bar on the leading edge of each working, blocked, or done row,
     /// whichever status icons are drawn.
     pub edge_rail: bool,
@@ -240,6 +249,8 @@ pub struct Config {
     pub layout: Layout,
     pub(crate) link_handlers: crate::link_handlers::Handlers,
     pub(crate) link_plugins: Vec<crate::link_handlers::Plugin>,
+    /// Lending virtual Macs to the user's other computers, and borrowing.
+    pub machine: MachineConfig,
     /// Configured families, sorted, that font resolution found no installed
     /// family for; `diagnostic` reports them.
     pub(crate) missing_fonts: Vec<String>,
@@ -271,6 +282,8 @@ pub struct Config {
     /// header visible. Set in Settings > Sidebar or with
     /// `sheprd config set show_agents_header false`.
     pub show_agents_header: bool,
+    /// The right-hand panel of changed files, beside the terminals.
+    pub show_changes_panel: bool,
     /// The mark before a device's name in the sidebar, in the layouts that
     /// draw one: where the device runs and how it is reached.
     pub show_device_icons: bool,
@@ -300,6 +313,10 @@ pub struct Config {
     pub sidebar: FontConfig,
     /// Daemon sidebar rows, falling back to defaults when invalid.
     pub sidebar_layout: SidebarLayout,
+    /// How the Moonframe sidebar shows each host's load: shares beside its
+    /// name, or lines under it with the sparklines and meters. Compact by
+    /// default.
+    pub sidebar_load: status_bar::Detail,
     /// Spacing overrides, host colours, and selection marking for the sidebar.
     pub sidebar_style: SidebarStyle,
     /// Wheel scrollback draws panes between rows, following the OS deltas.
@@ -320,6 +337,7 @@ pub struct Config {
     pub tab_layout: TabLayoutMode,
     pub tabs: FontConfig,
     pub terminal: FontConfig,
+    pub terminal_backend: TerminalBackend,
     /// Blank space around every terminal's cells.
     pub terminal_padding: Padding,
     pub theme: String,
@@ -348,47 +366,6 @@ pub enum LinkTarget {
     System,
     /// A browser tab in the workspace, where the build can show pages.
     BrowserTab,
-}
-
-/// VS Code as a tab of a space's editor groups, served by
-/// `code serve-web`. Each space that shows it gets
-/// its own page, which starts at the server's address and then goes
-/// wherever it navigates.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct CodeConfig {
-    /// Where the server comes from. Unset, it is `address` when `url` is
-    /// set, as before there was a choice, else `start` once VS Code is found.
-    pub(crate) mode: Option<CodeMode>,
-    /// The server to use in `address` mode. `None` leaves the panel empty,
-    /// with a hint to set it.
-    pub(crate) url: Option<crate::browser::WebUrl>,
-    /// The port of the server the app starts, picked once and kept: VS Code
-    /// keeps its settings in the storage of the page's origin.
-    pub(crate) port: Option<std::num::NonZeroU16>,
-    /// The user accepted VS Code's server license in the app. Until then
-    /// the app starts nothing, since it would accept it for them.
-    pub(crate) license_accepted: bool,
-}
-
-/// Where VS Code tabs' server comes from.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum CodeMode {
-    /// The app starts `code serve-web` itself.
-    Start,
-    /// A server the user runs, at `url`.
-    Address,
-}
-
-/// One change to the `[code]` table.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum CodeEdit {
-    /// Sets the address, or removes it with `None`.
-    Url(Option<crate::browser::WebUrl>),
-    Mode(CodeMode),
-    Port(std::num::NonZeroU16),
-    AcceptLicense,
 }
 
 /// Where a clicked file path opens. Alt-click (Option on macOS) opens it in
@@ -443,6 +420,7 @@ impl Default for Config {
             contrast: Contrast::default(),
             daytona: DaytonaConfig::default(),
             devices: BTreeMap::new(),
+            edge_light: EdgeLight::default(),
             edge_rail: false,
             editor_command: None,
             favorite_themes: Vec::new(),
@@ -460,6 +438,7 @@ impl Default for Config {
             layout: Layout::default(),
             link_handlers: crate::link_handlers::Handlers::default(),
             link_plugins: Vec::new(),
+            machine: MachineConfig::default(),
             missing_fonts: Vec::new(),
             missing_weight: None,
             mods: crate::mods::Config::default(),
@@ -476,6 +455,7 @@ impl Default for Config {
             remove_merged_worktrees: false,
             show_agents: true,
             show_agents_header: true,
+            show_changes_panel: false,
             show_device_icons: true,
             show_gpu_load: false,
             show_listening_ports: true,
@@ -489,6 +469,7 @@ impl Default for Config {
             show_worktree_banner: false,
             sidebar: font(monospace, 12.0),
             sidebar_layout: SidebarLayout::default(),
+            sidebar_load: status_bar::Detail::Compact,
             sidebar_style: SidebarStyle::default(),
             smooth_scroll: true,
             sound: SoundConfig::default(),
@@ -502,6 +483,7 @@ impl Default for Config {
             // sidebar and terminal use, as they do in the reference UI.
             tabs: font(monospace, 12.0),
             terminal: font(monospace, 14.0),
+            terminal_backend: TerminalBackend::Herdr,
             terminal_padding: Padding::default(),
             theme: "Default".into(), // i18n: data
             ui: font(ui, 12.0),
@@ -542,6 +524,7 @@ struct Settings {
     contrast: Contrast,
     daytona: DaytonaConfig,
     devices: BTreeMap<String, DeviceSettings>,
+    edge_light: EdgeLight,
     edge_rail: Option<bool>,
     editor_command: Option<crate::editor::EditorCommand>,
     favorite_themes: Vec<String>,
@@ -557,6 +540,7 @@ struct Settings {
     layout: Layout,
     link_handlers: Vec<crate::link_handlers::Handler>,
     link_plugins: Vec<crate::link_handlers::Plugin>,
+    machine: MachineConfig,
     mods: crate::mods::Config,
     notifications: NotificationSettings,
     open_files_in: FileTarget,
@@ -570,6 +554,7 @@ struct Settings {
     remove_merged_worktrees: Option<bool>,
     show_agents: Option<bool>,
     show_agents_header: Option<bool>,
+    show_changes_panel: Option<bool>,
     show_device_icons: Option<bool>,
     show_gpu_load: Option<bool>,
     show_listening_ports: Option<bool>,
@@ -582,6 +567,7 @@ struct Settings {
     show_window_controls: Option<bool>,
     show_worktree_banner: Option<bool>,
     sidebar: sidebar_style::SidebarSettings,
+    sidebar_load: Option<status_bar::Detail>,
     smooth_scroll: Option<bool>,
     sound: SoundConfig,
     sprites: SpritesConfig,
@@ -592,6 +578,7 @@ struct Settings {
     tab_layout: TabLayoutMode,
     tabs: FontSettings,
     terminal: FontSettings,
+    terminal_backend: Option<TerminalBackend>,
     theme: Option<String>,
     ui: FontSettings,
     undo_close_tab: undo_close::UndoCloseTabSettings,
@@ -905,6 +892,7 @@ impl Config {
         config.remove_merged_worktrees = settings.remove_merged_worktrees.unwrap_or(false);
         config.show_agents = settings.show_agents.unwrap_or(true);
         config.show_agents_header = settings.show_agents_header.unwrap_or(true);
+        config.show_changes_panel = settings.show_changes_panel.unwrap_or(false);
         config.show_device_icons = settings.show_device_icons.unwrap_or(true);
         config.show_gpu_load = settings.show_gpu_load.unwrap_or(false);
         config.show_listening_ports = settings.show_listening_ports.unwrap_or(true);
@@ -918,6 +906,7 @@ impl Config {
             .show_window_controls
             .unwrap_or(cfg!(target_os = "linux"));
         config.show_worktree_banner = settings.show_worktree_banner.unwrap_or(false);
+        config.sidebar_load = settings.sidebar_load.unwrap_or(status_bar::Detail::Compact);
         config.smooth_scroll = settings.smooth_scroll.unwrap_or(true);
         // keep-sorted end
         settings.mods.validate()?;
@@ -929,6 +918,7 @@ impl Config {
         config.ssh = settings.ssh;
         let (status_icons, legacy_rail) = status_icons::SavedIcons::resolve(settings.status_icons);
         config.status_icons = status_icons;
+        config.edge_light = settings.edge_light;
         config.edge_rail = settings.edge_rail.unwrap_or(legacy_rail);
         config.zen = settings.zen.try_into()?;
         config.undo_close_tab = settings.undo_close_tab.try_into()?;
@@ -945,6 +935,7 @@ impl Config {
         config.link_handlers = crate::link_handlers::Handlers::compile(settings.link_handlers)?;
         crate::link_handlers::validate_plugins(&settings.link_plugins)?;
         config.link_plugins = settings.link_plugins;
+        config.machine = settings.machine;
         config.code = settings.code;
         settings.px0.check()?;
         config.px0 = settings.px0;
@@ -953,7 +944,12 @@ impl Config {
         config.open_files_in = settings.open_files_in;
         config.editor_command = settings.editor_command;
         config.keep_selection_after_copy = settings.keep_selection_after_copy.unwrap_or(true);
-        config.herdr_2_terminals = settings.herdr_2_terminals.unwrap_or(false);
+        config.terminal_backend = TerminalBackend::selected(
+            settings.terminal_backend,
+            settings.herdr_2_terminals.unwrap_or(false),
+            cfg!(feature = "tmux"),
+        );
+        config.herdr_2_terminals = config.terminal_backend == TerminalBackend::Core;
         config.herdr_2_scrollback = herdr_2::scrollback(settings.herdr_2_scrollback);
         for (name, font, settings) in [
             ("sidebar", &mut config.sidebar, settings.sidebar.font),

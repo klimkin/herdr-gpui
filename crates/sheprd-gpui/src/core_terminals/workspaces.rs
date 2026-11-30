@@ -10,7 +10,6 @@ use crate::{
     SheprdWindow,
     browser::{Location, Scope, Store, scope},
     i18n::fl,
-    reorder::Beside,
     window::Flash,
 };
 use gpui::{prelude::*, *};
@@ -86,6 +85,8 @@ impl SheprdWindow {
         };
         self.start_core_program(
             Purpose::Tab {
+                focus: true,
+                group: None,
                 scope: scope_of(self),
                 workspace: id,
             },
@@ -116,13 +117,26 @@ impl SheprdWindow {
         };
         self.start_core_program(
             Purpose::Tab {
+                focus: true,
+                group: None,
                 scope: scope.clone(),
                 workspace: id.clone(),
             },
             spawn,
             cx,
         );
-        self.start_core_chat_tab(agent, scope, id, Some(cwd), cx)
+        self.start_core_chat_tab(
+            agent,
+            Purpose::Tab {
+                focus: true,
+                scope,
+                workspace: id,
+                group: None,
+            },
+            Some(cwd),
+            None,
+            cx,
+        )
     }
 
     /// Keeps a new workspace for a checkout at `cwd` whose first tab shows
@@ -186,7 +200,9 @@ impl SheprdWindow {
         } else {
             &self.endpoints[index].live
         };
-        self.config.herdr_2_terminals || live.missing_installation
+        self.config.terminal_backend == crate::config::TerminalBackend::Tmux
+            || self.config.herdr_2_terminals
+            || live.missing_installation
     }
 
     /// Shows this computer and brings its kept workspace in `cwd` to the
@@ -478,14 +494,14 @@ impl SheprdWindow {
     }
 
     /// Moves a kept workspace beside another of the selected host's.
-    pub(crate) fn move_kept_workspace(
+    pub(crate) fn move_kept_workspaces(
         &mut self,
-        id: &str,
-        beside: Beside<&str>,
+        ids: &[String],
+        before: Option<&str>,
         cx: &mut Context<Self>,
     ) -> bool {
         let scope = scope_of(self);
-        let moved = Store::update(cx, |store| store.move_kept(&scope, id, beside));
+        let moved = Store::update(cx, |store| store.move_kept(&scope, ids, before));
         if moved {
             self.refresh_core_session(cx);
             cx.notify();

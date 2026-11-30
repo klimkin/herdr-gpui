@@ -57,6 +57,9 @@ public enum ScreenEffect: String, CaseIterable, Codable, Hashable, Sendable {
     case lasers
     case love
     case spotlight
+    /// A nudge, as MSN Messenger's: the chat shakes and buzzes to get the
+    /// person's attention.
+    case wizz
     case zap
     // keep-sorted end
 
@@ -73,6 +76,7 @@ public enum ScreenEffect: String, CaseIterable, Codable, Hashable, Sendable {
         case .lasers: 3.6
         case .love: 3
         case .spotlight: 3.3
+        case .wizz: 1.2
         case .zap: 4.6
         }
     }
@@ -102,11 +106,40 @@ public struct AgentMessage: Hashable, Sendable {
     public enum Part: Hashable, Sendable {
         case markdown([MarkdownBlock])
         case bubble(BubbleEffect, [MarkdownBlock])
+        case interaction(AgentInteraction)
+        case cue(InteractionCue)
     }
 
     public var parts: [Part]
     /// The first screen effect the message asks for; later ones are dropped.
     public var screen: ScreenEffect?
+
+    /// All persistent interactions parsed from this message, in order.
+    public var interactions: [AgentInteraction] {
+        parts.compactMap { if case let .interaction(item) = $0 { item } else { nil } }
+    }
+
+    /// Whether this message contains at least one persistent interaction block.
+    public var hasInteraction: Bool {
+        parts.contains { if case .interaction = $0 { true } else { false } }
+    }
+
+    /// All semantic cues parsed from this message, in order.
+    public var cues: [InteractionCue] {
+        parts.compactMap { if case let .cue(item) = $0 { item } else { nil } }
+    }
+
+    /// All playable semantic cues in this message: explicit `::cue` lines plus
+    /// each interaction block's cue, in order of appearance.
+    public var allCues: [InteractionCue] {
+        parts.compactMap { part in
+            switch part {
+            case let .cue(item): item
+            case let .interaction(interaction): interaction.cue
+            case .markdown, .bubble: nil
+            }
+        }
+    }
 
     /// Bubbles per message; later ones show their Markdown without effect.
     public static let maxBubbles = 8
@@ -118,7 +151,12 @@ public struct AgentMessage: Hashable, Sendable {
 
     /// How many bubbles play in the message.
     public var bubbles: Int {
-        parts.count { if case .bubble = $0 { true } else { false } }
+        bubbleEffects.count
+    }
+
+    /// The effect of each bubble that plays, in order.
+    public var bubbleEffects: [BubbleEffect] {
+        parts.compactMap { if case let .bubble(effect, _) = $0 { effect } else { nil } }
     }
 
     /// The message's words in brief, for the effects that draw them: its
@@ -127,6 +165,7 @@ public struct AgentMessage: Hashable, Sendable {
         let paragraph = parts.lazy.flatMap { part -> [MarkdownBlock] in
             switch part {
             case let .markdown(blocks), let .bubble(_, blocks): blocks
+            case .interaction, .cue: []
             }
         }
         .compactMap { block -> String? in if case let .paragraph(text) = block { text } else { nil } }
@@ -143,7 +182,12 @@ public struct AgentMessage: Hashable, Sendable {
     /// and `:::` are dropped, and size spans keep only their words.
     public static func rowLine(_ line: String) -> String {
         let words = line.split(separator: " ", omittingEmptySubsequences: true).filter { word in
-            word != ":::" && BubbleEffect(opening: String(word)) == nil && ScreenEffect(line: String(word)) == nil
+            let token = String(word)
+            return token != ":::"
+                && token != "::cue"
+                && BubbleEffect(opening: token) == nil
+                && ScreenEffect(line: token) == nil
+                && AgentInteraction.opening(token) == nil
         }
         return String(InlineMarkdown.plainSized(words.joined(separator: " ")).characters)
     }
@@ -176,6 +220,31 @@ public struct AgentMessage: Hashable, Sendable {
                 markdown.append(line)
             } else if let effect = ScreenEffect(line: line) {
                 message.screen = message.screen ?? effect
+            } else if let cue = InteractionCue(line: line) {
+                flush()
+                message.parts.append(.cue(cue))
+            } else if let (directive, title) = AgentInteraction.opening(line) {
+                flush()
+                var inner: [String] = []
+                var code: OpenFence?
+                while index < lines.count {
+                    let line = lines[index]
+                    index += 1
+                    if let open = code {
+                        if open.closes(line) { code = nil }
+                    } else if BubbleEffect.closes(line) {
+                        break
+                    } else {
+                        code = OpenFence(opening: line)
+                    }
+                    inner.append(line)
+                }
+                let interaction = AgentInteraction.parse(
+                    directive: directive,
+                    title: title,
+                    inner: inner.joined(separator: "\n")
+                )
+                message.parts.append(.interaction(interaction))
             } else if let effect = BubbleEffect(opening: line) {
                 flush()
                 var inner: [String] = []

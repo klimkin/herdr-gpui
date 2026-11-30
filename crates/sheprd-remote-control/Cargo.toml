@@ -14,6 +14,7 @@ workspace = true
 # The daemon itself. Sheprd depends on this crate without it, for the
 # control protocol and `app` alone, so Tokio never reaches the GUI.
 default = ["server"]
+tmux = ["dep:sheprd-tmux"]
 server = [
     "dep:aes-gcm",
     "dep:axum",
@@ -29,6 +30,7 @@ server = [
     "dep:mdns-sd",
     "dep:sheprd-backend",
     "dep:sheprd-session",
+    "dep:percent-encoding",
     "dep:pulldown-cmark",
     "dep:quinn",
     "dep:rcgen",
@@ -47,6 +49,12 @@ server = [
     "dep:x509-parser",
 ]
 
+[[example]]
+# A relay and a computer behind it echoing through the end-to-end tunnel,
+# for the iOS app's live relay tests.
+name              = "relay_echo_computer"
+required-features = ["server"]
+
 [[bin]]
 name              = "sheprd-remote-control"
 path              = "src/main.rs"
@@ -57,11 +65,15 @@ required-features = ["server"]
 secrecy.workspace              = true
 sheprd-apns                    = { optional = true, workspace = true }
 sheprd-chat-protocol.workspace = true
+sheprd-credentials.workspace = true
 sheprd-client.workspace        = true
 sheprd-github.workspace        = true
 # Relay addresses in `[remote] relays`; with `server`, listening on them
 # (`client`), so paired phones reach this computer from anywhere.
 sheprd-relay.workspace         = true
+# The fleet access file a plain host's agent takes, and the removal frames
+# daemons and agents share (`control::fleet`); no runtime.
+sheprd-relay-agent.workspace   = true
 # Checking the far computer's signed answer to a phone's relay keys
 # (`control::host_relay`), which Sheprd does too; already in its graph
 # through `sheprd-relay`.
@@ -100,6 +112,8 @@ if-addrs       = { optional = true, workspace = true }
 maud           = { optional = true, workspace = true }
 # Advertises the daemon over Bonjour so phones nearby find it to pair.
 mdns-sd        = { optional = true, workspace = true }
+# Paths of the files a phone asks a browser tab for.
+percent-encoding = { optional = true, workspace = true }
 pulldown-cmark = { optional = true, workspace = true }
 # The relay connection a desktop's claim and `relay-connect` dial over.
 quinn          = { optional = true, workspace = true }
@@ -109,13 +123,14 @@ sheprd-backend = { optional = true, workspace = true }
 sheprd-core-client.workspace = true
 sheprd-session = { optional = true, workspace = true }
 sheprd-terminal = { optional = true, workspace = true }
+sheprd-tmux = { optional = true, workspace = true }
 sheprd-tunnel  = { features = ["tokio"], optional = true, workspace = true }
 socket2        = { optional = true, workspace = true }
 # This computer's CPU and memory, shown above its workspaces on a phone.
 sysinfo        = { optional = true, workspace = true }
 time           = { optional = true, workspace = true }
 # `relay-connect` carries SSH between its stdio and the tunnel.
-tokio          = { features = ["io-std", "io-util"], optional = true, workspace = true }
+tokio          = { features = ["fs", "io-std", "io-util"], optional = true, workspace = true }
 tokio-rustls   = { optional = true, workspace = true }
 # The daemon log: requests, refused handshakes, and errors phones report.
 tracing-subscriber = { features = ["fmt"], optional = true, workspace = true }
@@ -126,9 +141,14 @@ x509-parser    = { optional = true, workspace = true }
 [target.'cfg(unix)'.dependencies]
 
 [dev-dependencies]
+anyhow.workspace            = true
 futures-util.workspace      = true
 # A real relay on loopback, for the daemon's relay tests.
 sheprd-relay                = { features = ["client", "server"], workspace = true }
+# A plain host's agent on loopback, taking removals from the daemon.
+sheprd-relay-agent          = { features = ["runtime"], workspace = true }
 roxmltree.workspace         = true
+# A paused clock, so tests bound the daemon's own waits and not load.
+tokio                       = { features = ["test-util"], workspace = true }
 tokio-tungstenite.workspace = true
 tower.workspace             = true

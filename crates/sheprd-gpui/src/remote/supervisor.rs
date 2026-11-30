@@ -9,13 +9,16 @@ use super::service::{self, Outcome};
 use crate::{config::RemoteConfig, i18n::Localize};
 use gpui::{App, BackgroundExecutor, Global, Task};
 use sheprd_remote_control::app::firewall::{self, Approval};
+use sheprd_remote_control::control::browser_tabs::BrowserTabs;
 use sheprd_remote_control::control::pull_requests::PullRequests;
 use sheprd_remote_control::control::{self, Device, DeviceId, Request, Response, Status};
 
+mod browser_tabs;
 mod changes;
 mod github;
 mod links;
 mod pull_requests;
+mod push_status;
 mod update;
 pub(crate) use links::Links;
 use std::{
@@ -95,6 +98,8 @@ pub(crate) struct Supervisor {
     /// How long the firewall's approval of the running daemon lasts, as
     /// last checked after a service change.
     approval: Approval,
+    browser_tabs: Option<Arc<BrowserTabs>>,
+    browser_tabs_sent: Option<Arc<BrowserTabs>>,
     /// Answering phones' questions about workspaces.
     changes: changes::Changes,
     check_approval: CheckApproval,
@@ -106,6 +111,8 @@ pub(crate) struct Supervisor {
     /// Lending the main GitHub account to phones.
     github: github::Lending,
     health: Health,
+    /// Linked hosts' push status, for Settings.
+    host_push: push_status::HostPushes,
     /// The status marks set in Sheprd (`status_icons`), by config name,
     /// which the phone's lists draw too.
     indicators: Option<&'static str>,
@@ -123,15 +130,21 @@ pub(crate) struct Supervisor {
     pull_requests_checked: Option<Instant>,
     pull_requests_sent: Option<Arc<PullRequests>>,
     pull_requests_sent_at: Option<Instant>,
+    /// How the daemon's iPhone pushes leave it, asked while Settings
+    /// watches; `None` until asked, or from a daemon too old to say.
+    push_status: Option<control::push::PushStatus>,
     quitting: bool,
     reconcile: Reconcile,
     reconciling: bool,
     restart: Restart,
     send: Send,
+    /// Local chat panes known to have an active read-only share.
+    shared_panes: std::collections::BTreeSet<String>,
     /// The settings the service was last brought in line with.
     synced: Option<RemoteConfig>,
     /// Where the app's updater stands, and a phone's update running.
     updates: Updates,
+    voice_polling: bool,
     watchers: Rc<Cell<usize>>,
     // keep-sorted end
 }
@@ -142,6 +155,8 @@ impl Default for Supervisor {
             // keep-sorted start
             address: super::state_dir().ok().map(|dir| control::address(&dir)),
             approval: Approval::Lasting,
+            browser_tabs: None,
+            browser_tabs_sent: None,
             changes: changes::Changes::default(),
             check_approval: check_approval_host,
             config: RemoteConfig::default(),
@@ -149,6 +164,7 @@ impl Default for Supervisor {
             failure: None,
             github: github::Lending::default(),
             health: Health::Off,
+            host_push: push_status::HostPushes::default(),
             indicators: None,
             indicators_sent: None,
             last_poll: None,
@@ -160,13 +176,16 @@ impl Default for Supervisor {
             pull_requests_checked: None,
             pull_requests_sent: None,
             pull_requests_sent_at: None,
+            push_status: None,
             quitting: false,
             reconcile: reconcile_host,
             reconciling: false,
             restart: restart_host,
             send: control::request,
+            shared_panes: std::collections::BTreeSet::new(),
             synced: None,
             updates: Updates::default(),
+            voice_polling: false,
             watchers: Rc::default(),
             // keep-sorted end
         }
@@ -201,10 +220,18 @@ fn check_approval_host() -> Approval {
     })
 }
 
-/// The real restart: this user's host.
+/// The real restart: this user's host, and the daemon answering its address.
 fn restart_host(config: &RemoteConfig) -> crate::Result<Outcome> {
-    let host = super::host(super::state_dir()?)?;
-    service::restart(config, &host, service::run).map_err(Into::into)
+    let state_dir = super::state_dir()?;
+    let address = control::address(&state_dir);
+    let host = super::host(state_dir)?;
+    service::restart(
+        config,
+        &host,
+        |request| control::request(&address, request),
+        service::run,
+    )
+    .map_err(Into::into)
 }
 
 /// The firewall check after a service change: only a running service has
@@ -290,6 +317,12 @@ impl Supervisor {
         if supervisor.quitting || !supervisor.loaded {
             return;
         }
+        // Linked hosts have daemons of their own, asked whether or not this
+        // computer's runs or answers, while Settings watches.
+        if supervisor.watchers.get() > 0 {
+            Self::refresh_hosts(cx);
+        }
+        let supervisor = cx.global_mut::<Self>();
         // Presence runs the nearby helper while the daemon it reports to
         // does.
         {
@@ -326,6 +359,7 @@ impl Supervisor {
             if supervisor.health != Health::Off || supervisor.devices.is_some() {
                 supervisor.health = Health::Off;
                 supervisor.devices = None;
+                supervisor.push_status = None;
                 cx.refresh_windows();
             }
             return;
@@ -335,6 +369,7 @@ impl Supervisor {
         }
         Self::poll_changes(cx);
         Self::poll_github_leases(cx);
+        Self::poll_voice(cx);
         let supervisor = cx.global_mut::<Self>();
         let watched = supervisor.watchers.get() > 0;
         let interval = if watched { WATCHED } else { UNWATCHED };
@@ -362,12 +397,18 @@ impl Supervisor {
                     .pull_requests_sent_at
                     .is_none_or(|sent| sent.elapsed() >= Duration::from_secs(30))
         });
+        let browser_tabs = supervisor
+            .browser_tabs
+            .clone()
+            .filter(|snapshot| supervisor.browser_tabs_sent.as_ref() != Some(snapshot));
         let outgoing = supervisor.links.outgoing();
         let update = supervisor.updates.outgoing();
         let task = executor.spawn(async move {
             let status = send(&address, &Request::Status);
             // Every poll: the title bar shows whether any phone is paired.
             let devices = status.is_ok().then(|| send(&address, &Request::Devices));
+            // Only Settings shows it, so only while it watches.
+            let push = (watched && status.is_ok()).then(|| send(&address, &Request::PushStatus));
             // The daemon keeps the set across restarts; it is sent again
             // only when it changes or a poll found the daemon down.
             let sent = indicators.filter(|name| {
@@ -392,6 +433,18 @@ impl Supervisor {
                         Ok(Response::Done)
                     )
             });
+            let sent_tabs = browser_tabs.filter(|snapshot| {
+                status.is_ok()
+                    && matches!(
+                        send(
+                            &address,
+                            &Request::BrowserTabs {
+                                snapshot: snapshot.as_ref().clone(),
+                            },
+                        ),
+                        Ok(Response::Done)
+                    )
+            });
             let hosts = status
                 .is_ok()
                 .then(|| links::exchange(&address, send, outgoing));
@@ -407,12 +460,21 @@ impl Supervisor {
                     Ok(Response::AppUpdate { requested: true })
                 )
             });
-            (status, devices, sent, sent_prs, hosts, update_asked)
+            let sent = (sent, sent_prs, sent_tabs);
+            (status, devices, push, sent, hosts, update_asked)
         });
         cx.spawn(async move |cx| {
-            let (status, devices, sent, sent_prs, hosts, update_asked) = task.await;
+            let (status, devices, push, (sent, sent_prs, sent_tabs), hosts, update_asked) =
+                task.await;
             cx.update(|cx| {
                 let supervisor = cx.global_mut::<Self>();
+                let push_changed = match push {
+                    Some(push) => supervisor.push_polled(push),
+                    // A daemon that stopped answering no longer says how
+                    // its pushes leave it.
+                    None if status.is_err() => supervisor.push_status.take().is_some(),
+                    None => false,
+                };
                 if update_asked {
                     supervisor.updates.requested();
                 }
@@ -420,15 +482,19 @@ impl Supervisor {
                     supervisor.indicators_sent = None;
                     supervisor.pull_requests_sent = None;
                     supervisor.pull_requests_sent_at = None;
+                    supervisor.browser_tabs_sent = None;
                     supervisor.links.lost();
                 } else if sent.is_some() {
                     supervisor.indicators_sent = sent;
+                }
+                if let Some(sent) = sent_tabs {
+                    supervisor.browser_tabs_sent = Some(sent);
                 }
                 if let Some(sent) = sent_prs {
                     supervisor.pull_requests_sent = Some(sent);
                     supervisor.pull_requests_sent_at = Some(Instant::now());
                 }
-                if supervisor.polled(status, devices) {
+                if supervisor.polled(status, devices) || push_changed {
                     cx.refresh_windows();
                 }
                 if let Some(hosts) = hosts {
@@ -497,6 +563,22 @@ impl Supervisor {
     pub(crate) fn health(cx: &App) -> Health {
         cx.try_global::<Self>()
             .map_or(Health::Off, |supervisor| supervisor.health.clone())
+    }
+
+    pub(crate) fn is_pane_shared(pane: &str, cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .is_some_and(|supervisor| supervisor.shared_panes.contains(pane))
+    }
+
+    pub(crate) fn set_pane_shared(cx: &mut App, pane: &str, active: bool) {
+        if cx.has_global::<Self>() {
+            let supervisor = cx.global_mut::<Self>();
+            if active {
+                supervisor.shared_panes.insert(pane.to_owned());
+            } else {
+                supervisor.shared_panes.remove(pane);
+            }
+        }
     }
 
     pub(crate) fn devices(cx: &App) -> Option<&[Device]> {

@@ -21,9 +21,10 @@ json=0
 
 usage() {
     cat <<'EOF'
-Usage: sheprd browser open [--no-focus] [--tab] URL
+Usage: sheprd browser open [--focus|--no-focus] [--tab] URL
        sheprd browser reload
        sheprd browser feedback [--wait SECONDS]
+       sheprd labels [list|add TAG|rename OLD NEW|remove TAG] [--worktree] [--pane ID | --workspace ID]
 
 Run on an SSH host, this asks the Sheprd window connected to this host to
 open URL in a browser tab of your workspace (HERDR_WORKSPACE_ID), or, in a
@@ -32,7 +33,8 @@ Herdr 2 terminal (HC_TERMINAL_ID), of the workspace that shows it.
   open URL      An http or https address, or a bare host such as
                 localhost:3000. An address on this host's localhost is
                 forwarded to the user's machine first.
-  --no-focus    Add the tab without switching to it.
+  --focus       Show the page immediately when the user asks.
+  --no-focus    Open the tab in the background (default).
   --tab         Accepted: a page from this host always opens as a tab.
   reload        Reload the tabs this pane opened.
   feedback      Herdr 2: return notes sent to this terminal (exit 4 if none).
@@ -44,8 +46,9 @@ their folder (for example `python3 -m http.server 8000`) and open
 localhost:8000. Herdr 1 notes arrive as your next prompt. In Herdr 2, collect
 notes with browser feedback --wait 600 (or feedback --wait 600).
 
-Herdr 2 callers can also use worktree, notes, scripts setup/run, checkpoint
-restore, teleport, and fan-out with Python 3. Run COMMAND --help for usage.
+Herdr 2 callers can also use tab [list], tab close-finished [ID...] [--dry-run],
+worktree, notes, scripts setup/run, checkpoint restore, teleport, and fan-out
+with Python 3. Run COMMAND --help for usage.
 These return scoped results; consequential work still waits for the app's
 confirmation. After timeout/cancellation inspect the app before retrying.
 
@@ -142,11 +145,12 @@ send() {
 }
 
 open_page() {
-    focus=1
+    action=open-background
     target=
     for arg in "$@"; do
         case $arg in
-            --no-focus) focus=0 ;;
+            --no-focus) action=open-background ;;
+            --focus) action=open ;;
             # A page from a host always opens as a tab.
             --tab) ;;
             --beside) fail 8 unsupported "A page opened from an SSH host opens as a tab; --beside is not available here." ;;
@@ -179,11 +183,7 @@ open_page() {
     esac
     [ "${#target}" -le $((CHUNK * CHUNKS)) ] ||
         fail 2 usage "Addresses longer than $((CHUNK * CHUNKS)) characters cannot be sent from an SSH host."
-    if [ "$focus" = 1 ]; then
-        send open "$target"
-    else
-        send open-background "$target"
-    fi
+    send "$action" "$target"
     if core_terminal; then
         done_message "Asked Sheprd to open $target; a window showing this terminal opens it."
     else
@@ -321,7 +321,7 @@ for arg in "$@"; do
     esac
 done
 case $family in
-    notes | worktree | scripts | checkpoint | teleport | fan-out)
+    notes | worktree | scripts | checkpoint | teleport | fan-out | tab)
         core_terminal || unavailable
         command -v python3 >/dev/null 2>&1 || fail 8 unsupported "Remote work requires python3."
         core_work "$@"
@@ -343,6 +343,13 @@ case ${1:-} in
     feedback)
         shift
         core_feedback "$@"
+        ;;
+    labels)
+        shift
+        find_remote_control
+        [ -x "$program" ] || fail 8 unsupported "Agent labels require sheprd-remote-control on this host."
+        if [ "$json" = 1 ]; then set -- "$@" --json; fi
+        exec "$program" labels "$@"
         ;;
     browser)
         shift

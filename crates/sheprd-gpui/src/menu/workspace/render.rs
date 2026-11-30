@@ -29,6 +29,22 @@ impl SheprdWindow {
             .input
             .as_ref()
             .map_or("", |input| input.text.trim());
+        if self.worktree_backend() != sheprd_backend::WorktreeBackend::HERDR
+            && !branch.is_empty()
+            && let Some(tree) = self
+                .menu
+                .target
+                .as_ref()
+                .and_then(|target| target.worktree.as_ref())
+            && let Ok(folder) =
+                sheprd_client::herdr::worktree::folder(std::path::Path::new(&tree.key), branch)
+        {
+            return format!(
+                "~/{}/{}",
+                sheprd_client::herdr::worktree::ROOT,
+                folder.display()
+            );
+        }
         match (repo, root) {
             _ if branch.is_empty() => fl!("workspace-dialog-daemon-names"),
             (Some(repo), Some(root)) => crate::worktree::checkout_preview(root, repo, branch),
@@ -88,10 +104,7 @@ impl SheprdWindow {
                         && !picker.filtered.is_empty()
                         && !picker.search.read(cx).is_composing()
                 }))
-            // Only a Herdr 1 workspace's close waits on its Git check; a kept
-            // workspace closes through the app and never starts one.
             && (action != WorkspaceAction::Close
-                || target.keeper != sheprd_session::Keeper::Herdr1
                 || self.menu.close_check.as_ref().is_some_and(|check| {
                     check.allows(
                         self.menu
@@ -249,13 +262,26 @@ impl SheprdWindow {
                     // text is messages.
                     self.render_host_picker(picker, |caption, field| row(caption.into(), field), cx)
                 }))
+                .child(row(
+                    fl!("workspace-dialog-backend").into(),
+                    self.render_worktree_backend(creating, cx)
+                        .into_any_element(),
+                ))
+                .when(
+                    self.worktree_backend() == crate::menu::worktree_backend::Backend::T3,
+                    |body| body.child(fl!("workspace-dialog-t3-pair")),
+                )
                 // Agents start through this host's CLI, so only a checkout
                 // made here can land in one.
                 .children(
                     self.menu
                         .landing
                         .as_ref()
-                        .filter(|_| destination == crate::dispatch::Destination::Here)
+                        .filter(|_| {
+                            destination == crate::dispatch::Destination::Here
+                                && self.worktree_backend()
+                                    != crate::menu::worktree_backend::Backend::T3
+                        })
                         .map(|picker| {
                             row(
                                 fl!("workspace-dialog-lands-in").into(),
@@ -330,7 +356,7 @@ impl SheprdWindow {
                 }))
                 .children(deletion.and_then(|deletion| self.archive_note(target, deletion, cx))),
         };
-        if action == WorkspaceAction::Close && target.keeper == sheprd_session::Keeper::Herdr1 {
+        if action == WorkspaceAction::Close {
             body = body.child(
                 div()
                     .debug_selector(|| "close-git-status".into())
@@ -348,6 +374,9 @@ impl SheprdWindow {
         if self.menu.input.is_some() && action != WorkspaceAction::NewWorktree {
             body = body.child(self.render_dialog_input(cx));
         }
+        if action == WorkspaceAction::Rename {
+            body = body.children(self.render_naming(cx));
+        }
         if let Some(error) = &self.menu.error {
             body = body.child(
                 div()
@@ -360,7 +389,9 @@ impl SheprdWindow {
                     .child(error.clone()),
             );
         }
-        if creating || removing {
+        if let Some(removal) = self.removal.as_ref().filter(|_| removing) {
+            body = body.child(self.render_removal_progress(removal));
+        } else if creating {
             // Dismissing only closes the panel; the daemon keeps the queued work.
             let waiting = match self.dispatch_job.as_ref().filter(|_| dispatching) {
                 Some(job) => fl!("workspace-dialog-job-waiting", status = job.status()),
@@ -468,7 +499,30 @@ impl SheprdWindow {
                     }),
             )
             .when(action == WorkspaceAction::NewWorktree, |dialog| {
-                dialog.child(self.render_worktree_tabs(cx))
+                dialog.child(self.render_worktree_tabs(cx)).when(
+                    listing
+                        && self
+                            .menu
+                            .worktree
+                            .as_ref()
+                            .is_some_and(|s| s.tab != crate::menu::worktree_source::Tab::Existing),
+                    |dialog| {
+                        dialog.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .px(px(16.))
+                                .pt(px(8.))
+                                .child(fl!("workspace-dialog-backend"))
+                                .child(self.render_worktree_backend(
+                                    creating
+                                        || self.menu.worktree.as_ref().is_some_and(|s| s.busy()),
+                                    cx,
+                                )),
+                        )
+                    },
+                )
             })
             .child(if action == WorkspaceAction::OpenWorktree {
                 self.render_existing_worktrees(cx)

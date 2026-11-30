@@ -30,12 +30,12 @@ pub(super) struct Group<'a> {
 }
 
 impl<'a> Group<'a> {
-    /// `section`'s share of `transcript`. A kind from a newer program is
-    /// listed with the shells, as something left running.
+    /// `section`'s share of `transcript`.
     pub(super) fn of(transcript: &'a Transcript, section: RailSection) -> Self {
         let mine = |activity: &&Activity| match activity.kind {
             ActivityKind::Subagent => section == RailSection::Subagents,
-            ActivityKind::Shell | ActivityKind::Other => section == RailSection::Shells,
+            ActivityKind::Other => section == RailSection::Tasks,
+            ActivityKind::Shell => section == RailSection::Shells,
             ActivityKind::Monitor => section == RailSection::Monitors,
         };
         let (running, mut ended): (Vec<_>, Vec<_>) = transcript
@@ -189,14 +189,15 @@ impl SheprdWindow {
     }
 
     fn go_to_chat_call(&mut self, pane_id: &str, call: &str, cx: &mut Context<Self>) {
-        let index = self.chats.pane_mut(pane_id).and_then(|chat| {
-            chat.session.transcript().entries.iter().position(
+        let id =
+            self.chats.pane(pane_id).and_then(|chat| {
+                chat.session.transcript().entries.iter().find(
                 |entry| matches!(&entry.kind, EntryKind::Tool(tool) if tool.call_id == call),
-            )
-        });
+            ).map(|e| e.id)
+            });
         // A card dropped to keep the transcript bounded has nowhere to go.
-        if let Some(index) = index {
-            self.go_to_chat_prompt(pane_id, index, cx);
+        if let Some(id) = id {
+            self.inspect_chat_tool(pane_id, id, cx);
         }
     }
 
@@ -357,7 +358,7 @@ impl SheprdWindow {
                 theme.ink(theme.palette[3]),
             ),
             ActivityState::Finished => ("icons/status-solid-done.svg", theme.ink(theme.palette[2])),
-            ActivityState::Failed => ("icons/x.svg", theme.ink(theme.palette[1])),
+            ActivityState::Failed => ("icons/error.svg", theme.ink(theme.palette[1])),
             ActivityState::Killed => ("icons/status-outline-idle.svg", theme.muted),
         };
         svg()

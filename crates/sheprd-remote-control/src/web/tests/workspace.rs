@@ -55,19 +55,24 @@ fn with_checkouts(dir: &std::path::Path, checkout: &std::path::Path) -> Shared {
 }
 
 #[test]
-fn herdr_closes_the_workspace_alone_and_never_forces_a_deletion() {
+fn herdr_closes_the_workspace_alone_and_forces_a_deletion_only_when_asked() {
     let (method, params) = herdr_call(Action::Close, "w1");
     assert_eq!(method.name(), "workspace.close");
     assert_eq!(
         params,
         json!({ "workspace_id": "w1", "close_group": false })
     );
-    let (method, params) = herdr_call(Action::RemoveWorktree, "w1");
+    let (method, params) = herdr_call(Action::RemoveWorktree { discard: false }, "w1");
     assert_eq!(method, ApiMethod::WorktreeRemove);
     assert_eq!(method.name(), "worktree.remove");
     assert_eq!(
         params,
         json!({ "workspace_id": "w1", "force": false, "trust_repository": false })
+    );
+    let (_, params) = herdr_call(Action::RemoveWorktree { discard: true }, "w1");
+    assert_eq!(
+        params,
+        json!({ "workspace_id": "w1", "force": true, "trust_repository": false })
     );
 }
 
@@ -156,4 +161,206 @@ async fn only_a_linked_worktree_without_an_archive_script_is_deleted_here() {
     let (status, _, body) = send(&state, remove("linked")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("archive script"), "{body}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn phone_close_notifies_open_desktop_before_calling_herdr() {
+    use crate::control::{Request, Response, layout};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::net::UnixListener,
+        sync::Mutex,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let herdr_events = events.clone();
+    let listener = UnixListener::bind(dir.path().join("h.sock")).unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            herdr_events
+                .lock()
+                .unwrap()
+                .push(format!("herdr:{}", req["method"].as_str().unwrap()));
+            stream
+                .write_all(b"{\"id\":\"remote\",\"result\":{}}\n")
+                .unwrap();
+        }
+    });
+    let client_socket = dir.path().join("h-client.sock");
+    let expected_scope = format!("local:{}", client_socket.display());
+    let layout = Layout {
+        connected: true,
+        boot: "b".into(),
+        working: 0,
+        workspaces: vec![workspace("w2", "/code/app", None)],
+    };
+    let state = state_with(dir.path(), Hub::offline_with_api(layout, client_socket));
+    let (stop, _) = tokio::sync::watch::channel(false);
+    crate::server::answer_for_tests(&state, &stop, Request::Status);
+    let desktop_state = state.clone();
+    let desktop_events = events.clone();
+    let desktop = std::thread::spawn(move || {
+        let (stop, _) = tokio::sync::watch::channel(false);
+        let Response::ChangeAsks { layout, .. } =
+            crate::server::answer_for_tests(&desktop_state, &stop, Request::ChangeAsks)
+        else {
+            panic!("expected ChangeAsks");
+        };
+        let ask = layout.first().expect("expected HerdrWorkspaceClosing");
+        assert_eq!(
+            ask.op,
+            layout::Op::HerdrWorkspaceClosing {
+                workspace: "w2".into(),
+                target: layout::HerdrCloseTarget::Local {
+                    scope: expected_scope,
+                },
+                cancel: false,
+            }
+        );
+        desktop_events.lock().unwrap().push("desktop:mark".into());
+        assert_eq!(
+            crate::server::answer_for_tests(
+                &desktop_state,
+                &stop,
+                Request::LayoutAnswer {
+                    id: ask.id,
+                    answer: layout::Answer::Done,
+                }
+            ),
+            Response::Done
+        );
+    });
+
+    let (_, token) = signed_in(&state, 7);
+    let request = terminal::authorized(post("/api/v2/workspaces/w2/close", json!({})), &token);
+    let (status, _, body) = send(&state, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    desktop.join().unwrap();
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "desktop:mark".to_owned(),
+            "herdr:workspace.close".to_owned()
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn phone_refused_worktree_remove_cancels_desktop_close_mark() {
+    use crate::control::{Request, Response, layout};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::net::UnixListener,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let initialized = sheprd_client::new_command("git")
+        .arg("-C")
+        .arg(checkout.path())
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    assert!(initialized.success());
+
+    let listener = UnixListener::bind(dir.path().join("h.sock")).unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            stream
+                .write_all(
+                    b"{\"id\":\"remote\",\"error\":{\"code\":\"dirty\",\"message\":\"dirty\"}}\n",
+                )
+                .unwrap();
+        }
+    });
+    let client_socket = dir.path().join("h-client.sock");
+    let expected_scope = format!("local:{}", client_socket.display());
+    let layout = Layout {
+        connected: true,
+        boot: "b".into(),
+        working: 0,
+        workspaces: vec![workspace(
+            "linked",
+            &checkout.path().to_string_lossy(),
+            Some(true),
+        )],
+    };
+    let state = state_with(dir.path(), Hub::offline_with_api(layout, client_socket));
+    let (stop, _) = tokio::sync::watch::channel(false);
+    crate::server::answer_for_tests(&state, &stop, Request::Status);
+    let desktop_state = state.clone();
+    let desktop = std::thread::spawn(move || {
+        let (stop, _) = tokio::sync::watch::channel(false);
+        let mut cancels = Vec::new();
+        for _ in 0..2 {
+            let Response::ChangeAsks { layout, .. } =
+                crate::server::answer_for_tests(&desktop_state, &stop, Request::ChangeAsks)
+            else {
+                panic!("expected ChangeAsks");
+            };
+            let ask = layout.first().expect("expected HerdrWorkspaceClosing");
+            let layout::Op::HerdrWorkspaceClosing {
+                workspace,
+                target,
+                cancel,
+            } = &ask.op
+            else {
+                panic!("unexpected op: {:?}", ask.op);
+            };
+            assert_eq!(workspace, "linked");
+            assert_eq!(
+                target,
+                &layout::HerdrCloseTarget::Local {
+                    scope: expected_scope.clone(),
+                }
+            );
+            cancels.push(*cancel);
+            assert_eq!(
+                crate::server::answer_for_tests(
+                    &desktop_state,
+                    &stop,
+                    Request::LayoutAnswer {
+                        id: ask.id,
+                        answer: layout::Answer::Done,
+                    }
+                ),
+                Response::Done
+            );
+        }
+        cancels
+    });
+
+    let (_, token) = signed_in(&state, 7);
+    let request = terminal::authorized(
+        post("/api/v2/workspaces/linked/remove-worktree", json!({})),
+        &token,
+    );
+    let (status, _, body) = send(&state, request).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("dirty"), "{body}");
+    assert_eq!(desktop.join().unwrap(), vec![false, true]);
+}
+
+#[test]
+fn herdr_close_target_carries_wsl_distribution_and_session() {
+    use crate::{control::layout::HerdrCloseTarget, web::workspace::herdr_close_target};
+    let wsl = sheprd_client::ConnectTarget::Wsl {
+        distro: "Ubuntu".into(),
+        session: "dev".into(),
+    };
+    assert_eq!(
+        herdr_close_target(&wsl),
+        Some(HerdrCloseTarget::Wsl {
+            distro: "Ubuntu".into(),
+            session: "dev".into(),
+        })
+    );
 }

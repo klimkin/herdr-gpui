@@ -2,10 +2,14 @@
 //! shared row and control builders in `ui`.
 mod chat;
 mod configuration;
+pub(in crate::settings_window) mod fleet;
 mod fonts;
 mod general;
 mod indicators;
+mod labs;
 mod language;
+#[cfg(target_os = "macos")]
+pub(in crate::settings_window) mod machines;
 pub(in crate::settings_window) mod notifications;
 pub(in crate::settings_window) mod remote_control;
 mod sidebar;
@@ -13,6 +17,7 @@ mod status_bar;
 mod tabs;
 pub(in crate::settings_window) mod text_shortcuts;
 mod theme;
+pub(in crate::settings_window) mod voice;
 mod window;
 
 use super::{SettingsWindow, inputs::DropdownField, ui};
@@ -36,6 +41,28 @@ pub(super) fn override_label(shared_value: &str, local: Option<&str>) -> String 
 }
 
 impl SettingsWindow {
+    /// A clickable macOS drill-down row that navigates to `target`.
+    pub(in crate::settings_window) fn drill_row(
+        &self,
+        id: &'static str,
+        target: super::Section,
+        summary: Option<String>,
+        last: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        ui::nav_row(
+            &self.theme,
+            id,
+            target.icon(),
+            target.squircle_color(),
+            target.label(),
+            target.lead(),
+            summary,
+            last,
+        )
+        .on_click(cx.listener(move |this, _, window, cx| this.select_section(target, window, cx)))
+    }
+
     /// Disables a row that edits Herdr's shared file when that file cannot be
     /// written, saying why instead of showing the description.
     fn gate_shared(&self, row: ui::Row) -> ui::Row {

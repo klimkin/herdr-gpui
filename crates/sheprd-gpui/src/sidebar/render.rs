@@ -10,10 +10,11 @@ use super::{
     cell::{Cell, Fold, RowContext, RowData, WorkspaceRow, layout_for},
     label_text, layout, line_height,
     reorder::{self, Plan},
+    repository,
     row::{RowIcon, RowLift, RowTree},
     scaled, sidebar_width, sticky,
     tokens::{self, SpaceContext},
-    visible_workspace_entries, wash,
+    visible_workspace_entries,
     workspaces::{displayed_workspace_status, workspace_badge, workspace_label, workspace_note},
 };
 use crate::direction::Logical;
@@ -24,6 +25,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 
+mod actions;
 mod agent_rows;
 mod device_tree;
 mod edges;
@@ -31,19 +33,78 @@ mod fold_hosts;
 mod header;
 mod menu_overlay;
 mod nested_agents;
+mod sections;
 
 pub(super) use header::header;
 pub(crate) use nested_agents::NestedReveal;
 
 impl SheprdWindow {
+    pub(crate) fn expanded_sidebar_width(&self, window: &Window) -> f32 {
+        sidebar_width(self.sidebar_width, f32::from(window.viewport_size().width))
+    }
+
     pub(crate) fn render_sidebar(
         &self,
         indicators: Indicators,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let width = sidebar_width(self.sidebar_width, f32::from(window.viewport_size().width));
+        let width = self.expanded_sidebar_width(window);
         let split = self.sidebar_split.unwrap_or(0.5).clamp(0.1, 0.9);
+        let font = &self.config.sidebar;
+        let theme = &self.theme;
+        let agents_panel = self.config.show_agents
+            && self.config.agents_placement == AgentsPlacement::Panel
+            && self.config.layout.mode.lists_workspaces();
+        let (mut spaces, drag) = self.sidebar_worktrees(indicators, width, window, cx);
+        spaces.style().flex_grow = Some(if agents_panel { split } else { 1. });
+        div()
+            .id("sidebar")
+            .debug_selector(|| "sidebar".into())
+            .role(Role::Navigation)
+            .aria_label(fl!("sidebar-label"))
+            .relative()
+            .w(px(width))
+            .flex_none()
+            .h_full()
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .text_font(font)
+            .text_size(px(font.size))
+            .line_height(px(line_height(font)))
+            .text_color(rgb(theme.foreground))
+            .bg(self.fill().panel(theme.sidebar_background()))
+            .border_e(px(1.))
+            .border_color(rgb(theme.active))
+            .child(spaces.child(self.sidebar_actions(cx)))
+            .when(agents_panel, |sidebar| {
+                let mut agents = self.render_agent_section(indicators, width, window, cx);
+                agents.style().flex_grow = Some(1. - split);
+                sidebar
+                    .child(self.sidebar_split_edge(theme, cx))
+                    .child(agents)
+            })
+            .children(self.render_mod_sidebar_sections(cx))
+            .map(|sidebar| {
+                if self.device_footer_shown() {
+                    sidebar.child(self.render_device_footer(cx))
+                } else {
+                    sidebar.child(self.render_sessions_anchor())
+                }
+            })
+            .child(self.sidebar_width_edge(width, cx))
+            .child(drag)
+    }
+
+    pub(crate) fn sidebar_worktrees(
+        &self,
+        indicators: Indicators,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Div, AnyElement) {
         let look = layout::for_config(&self.config, self.fill());
         let rows = layout_for(self.config.layout.mode);
         // The row a workspace menu was opened for keeps looking hovered while
@@ -55,6 +116,7 @@ impl SheprdWindow {
         let font = &self.config.sidebar;
         let spaces_custom = self.config.usage.inline
             && self.config.sidebar_layout.spaces != crate::config::SpaceLayout::default();
+        let repository_gap = repository::gap(&self.config);
         let theme = &self.theme;
         // The field is the heading, so it takes the heading's face.
         self.sidebar_search.input.update(cx, |input, cx| {
@@ -85,42 +147,24 @@ impl SheprdWindow {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
-        let mut agents = div()
-            .id("agents-scroll")
-            .debug_selector(|| "agents-scroll".into())
-            .role(Role::List)
-            .aria_label(fl!("sidebar-agents-label"))
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll();
-        self.sidebar_scroll.iter().for_each(sticky::settle);
+        sticky::settle(&self.sidebar_scroll[0]);
         spaces = spaces.track_scroll(&self.sidebar_scroll[0]);
-        agents = agents.track_scroll(&self.sidebar_scroll[1]);
         let multi = self.endpoints.len() > 1;
         let headed = multi || devices;
         let placement = self
             .config
             .show_agents
             .then_some(self.config.agents_placement);
-        let agents_panel = placement == Some(AgentsPlacement::Panel) && !devices;
         let nested_agents = placement == Some(AgentsPlacement::Nested) && !devices;
         let query = if tree_search {
             self.device_tree_query(cx)
         } else {
             String::new()
         };
-        let mut agent_count = 0;
         // The focused agent's row when agents nest under their workspaces.
         let mut nested_focus = None;
-        // A plugin view or a picked group hid every agent, rather than there
-        // being none.
-        let mut filtered = self.agent_group_filter().is_some();
-        // Child positions of the highlighted rows, for the one-time reveal below.
-        // Agent rows are counted by `agent_count`, which indexes that list.
         let mut space_rows = 0usize;
-        let mut highlighted = [None; 2];
+        let mut highlighted = None;
         // Each host header's endpoint index and child position in the spaces
         // list, for the header pinned over it.
         let mut host_rows = Vec::new();
@@ -150,6 +194,7 @@ impl SheprdWindow {
             },
             ..look
         };
+        let host_mark = self.sidebar_host_marks();
         for (endpoint_index, endpoint) in self.displayed_devices() {
             if !self.device_visible(&endpoint.id)
                 || (devices && !self.device_listed(endpoint_index, &query))
@@ -170,15 +215,10 @@ impl SheprdWindow {
             }
             let selected = endpoint_index == self.selected_endpoint;
             let endpoint_id = endpoint.id.clone();
-            let mark = wash::HostMark::resolve(
-                &self.config.sidebar_style,
-                &endpoint.label,
-                selected,
-                theme,
-            );
+            let mark = host_mark(endpoint, selected);
             if headed {
                 host_rows.push((endpoint_index, space_rows));
-                let header = self.host_row(endpoint, selected, look, width, false, cx);
+                let header = self.host_row(endpoint, (selected, mark), look, width, false, cx);
                 spaces = self.place_host_row(
                     spaces,
                     header,
@@ -189,16 +229,6 @@ impl SheprdWindow {
                 space_rows += 1;
             }
             if device_plan.is_some() {
-                continue;
-            }
-            if devices {
-                let (list, rows, focused) =
-                    self.append_device_agents(spaces, endpoint_index, indicators, look, width, cx);
-                spaces = list;
-                if let Some(row) = focused {
-                    highlighted[0] = Some(space_rows + row);
-                }
-                space_rows += rows;
                 continue;
             }
             let row_cx = RowContext {
@@ -212,9 +242,19 @@ impl SheprdWindow {
                 host: (multi && endpoint_id != crate::endpoint::LOCAL)
                     .then_some(endpoint.label.as_str()),
             };
+            if devices {
+                let (list, rows, focused) =
+                    self.append_device_agents(spaces, endpoint_index, row_cx, cx);
+                spaces = list;
+                if let Some(row) = focused {
+                    highlighted = Some(space_rows + row);
+                }
+                space_rows += rows;
+                continue;
+            }
             let live = if selected { &self.live } else { &endpoint.live };
             // Herdr 1's workspaces, then those the app keeps for Herdr 2.
-            let sessions = self.sessions(endpoint_index);
+            let sessions = self.sidebar_sessions(endpoint_index, cx);
             if sessions.is_empty() {
                 continue;
             }
@@ -236,18 +276,40 @@ impl SheprdWindow {
                     .then(|| crate::session_model::Sessions::front_of(keeper, session, kept_front))
                     .flatten();
                 let workspaces = &session.workspaces;
-                let entries = visible_workspace_entries(workspaces, collapsed_repos);
-                let drag = self.workspace_drag.as_ref().filter(|drag| {
-                    selected && drag.keeper == keeper && drag.previewing(workspaces)
-                });
+                let folder_statuses = crate::sidebar::workspaces::FolderStatuses::of(
+                    workspaces,
+                    collapsed_repos,
+                    &self.config.sidebar_style.workspace_groups,
+                );
+                let entries = visible_workspace_entries(
+                    workspaces,
+                    collapsed_repos,
+                    &self.config.sidebar_style.workspace_groups,
+                );
+                // Retained rows follow all live rows and have no daemon reorder target.
+                let live_rows = &workspaces[..workspaces
+                    .iter()
+                    .position(|row| self.is_closed_project_row(&endpoint_id, &row.id, cx))
+                    .unwrap_or(workspaces.len())];
+                let drag = self
+                    .workspace_drag
+                    .as_ref()
+                    .filter(|drag| selected && drag.keeper == keeper && drag.previewing(live_rows));
                 let floating = drag.is_some_and(|drag| drag.floating());
-                let plan = drag.and_then(|drag| Plan::new(workspaces, &drag.workspace));
+                let plan = drag.and_then(|drag| {
+                    Plan::new(
+                        workspaces,
+                        live_rows.len(),
+                        &self.config.sidebar_style.workspace_groups,
+                        &drag.workspace,
+                    )
+                });
                 // Each unit's shift for the drop in preview, from the heights the
                 // last frame laid out: shifting moves rows, never resizes them.
                 let base = space_rows;
                 let shifts = plan.as_ref().map_or_else(Vec::new, |plan| {
                     drop_requests = (0..=plan.len())
-                        .map(|slot| plan.request(workspaces, slot))
+                        .map(|slot| plan.request(live_rows, slot))
                         .collect();
                     drop_dragged = plan.dragged();
                     let mut heights = vec![0.; plan.len()];
@@ -257,10 +319,8 @@ impl SheprdWindow {
                             self.sidebar_scroll[0].bounds_for_item(base + position),
                         ) {
                             heights[unit] += f32::from(bounds.size.height);
-                            if spaces_custom && !entry.1 {
-                                heights[unit] +=
-                                    f32::from(self.config.sidebar_layout.spaces.row_gap)
-                                        * line_height(font);
+                            if !entry.1 {
+                                heights[unit] += repository_gap;
                             }
                         }
                     }
@@ -286,7 +346,7 @@ impl SheprdWindow {
                     let linked = crate::worktree_identity::is_linked(workspace);
                     let focused = front == Some(workspace.id.as_str());
                     if focused {
-                        highlighted[0] = Some(space_rows);
+                        highlighted = Some(space_rows);
                     }
                     let unit = plan.as_ref().and_then(|plan| plan.unit_of(index));
                     // The lifted row and the rows it carries, such as its group's
@@ -309,6 +369,7 @@ impl SheprdWindow {
                     }
                     space_rows += 1;
                     let id = workspace.id.clone();
+                    let closed_project = self.is_closed_project_row(&endpoint_id, &id, cx);
                     let press_id = id.clone();
                     let context_id = id.clone();
                     let hover_id = id.clone();
@@ -333,7 +394,12 @@ impl SheprdWindow {
                     let folds = fold.as_ref().map(|fold| fold.collapsed).zip(fold_toggle);
                     let label = workspace_label(workspace, indented);
                     let shown_status = if self.config.usage.inline {
-                        displayed_workspace_status(workspaces, workspace, collapsed_repos)
+                        displayed_workspace_status(
+                            workspaces,
+                            workspace,
+                            collapsed_repos,
+                            &folder_statuses,
+                        )
                     } else {
                         workspace.status
                     };
@@ -353,16 +419,9 @@ impl SheprdWindow {
                     } else {
                         Vec::new()
                     };
-                    let gap = if spaces_custom {
-                        match previous_indented.replace(indented) {
-                            Some(_) if !indented => {
-                                f32::from(self.config.sidebar_layout.spaces.row_gap)
-                                    * line_height(font)
-                            }
-                            _ => 0.,
-                        }
-                    } else {
-                        0.
+                    let gap = match previous_indented.replace(indented) {
+                        Some(_) if !indented => repository_gap,
+                        _ => 0.,
                     };
                     let removing_row = selected
                         && self.live.status.is_connected()
@@ -386,6 +445,27 @@ impl SheprdWindow {
                         }
                         + indicators.width(font)
                         + layout.gap();
+                    let origin_line =
+                        self.workspace_origin(endpoint_index, workspace, cx)
+                            .map(|origin| {
+                                let target = origin.clone();
+                                self.chrome_stop(
+                                    crate::window::chrome_focus::Region::Sidebar,
+                                    super::origin_line::element(
+                                        &format!("{endpoint_id}-{id}"),
+                                        &origin,
+                                        (under_left, content_x),
+                                        font,
+                                        theme,
+                                    ),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_space_origin(&target, window, cx);
+                                    },
+                                ))
+                            });
                     let note = workspace_note(
                         workspace,
                         crate::worktree_notes::Notes::of(cx),
@@ -446,6 +526,11 @@ impl SheprdWindow {
                             workspace,
                             label,
                             tree,
+                            repository: self
+                                .config
+                                .show_repository_icons
+                                .then(|| repository::name(workspace))
+                                .flatten(),
                             // A child hangs from the main checkout on the guide
                             // lines; one standing alone has no line to hang from,
                             // so it takes the branch glyph where the owner's
@@ -461,11 +546,13 @@ impl SheprdWindow {
                                 RowIcon::Blank
                             } else {
                                 let target = &endpoint.connection.target;
-                                self.avatars
+                                let image = self
+                                    .avatars
                                     .as_ref()
                                     .zip(Checkout::of(endpoint_index == 0, target, workspace))
-                                    .and_then(|(avatars, checkout)| avatars.image(checkout))
-                                    .map_or(RowIcon::Mark, RowIcon::Avatar)
+                                    .and_then(|(avatars, checkout)| avatars.image(checkout));
+                                let name = repository::name(workspace).unwrap_or(label);
+                                RowIcon::repository(name, image, theme)
                             },
                             fold,
                             grouped,
@@ -494,10 +581,25 @@ impl SheprdWindow {
                         (false, false) => RowLift::Resting,
                     })
                     .row()
+                    .when_some(mark.gap(gap, &look), |row, wash| row.child(wash))
+                    .when(
+                        self.config.layout.mode == crate::config::LayoutMode::Minimal && gap > 0.,
+                        |row| row.child(repository::separator(label, gap, content_x, theme)),
+                    )
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
+                            if closed_project {
+                                this.open_closed_project_menu(
+                                    &context_endpoint,
+                                    &context_id,
+                                    event.position,
+                                    window,
+                                    cx,
+                                );
+                                return;
+                            }
                             if this.navigate_endpoint(
                                 &context_endpoint,
                                 NavigationTarget::Workspace(&context_id),
@@ -534,17 +636,14 @@ impl SheprdWindow {
                         row.debug_selector(|| format!("workspace-{endpoint_id}-{id}"))
                     })
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        let selected = this.navigate_endpoint(
-                            &navigate_endpoint,
-                            NavigationTarget::Workspace(&id),
-                            cx,
-                        );
+                        let selected =
+                            this.activate_sidebar_workspace(&navigate_endpoint, &id, window, cx);
                         window.focus(&this.focus, cx);
                         // The first click of a double-click has already selected
                         // the row, so the second only opens the rename dialog its
                         // menu's Rename opens, which takes focus. The fold chevron
                         // stops its clicks, so folding fast never renames.
-                        if selected && event.click_count() == 2 {
+                        if selected && !closed_project && event.click_count() == 2 {
                             this.open_workspace_dialog_for(
                                 &id,
                                 crate::menu::WorkspaceAction::Rename,
@@ -558,14 +657,17 @@ impl SheprdWindow {
                     // another endpoint's menu would have to select it first, and
                     // resting the pointer must not switch which daemon is shown.
                     // The feature is opt-in, so rows stay unarmed without it.
-                    .when(selected && self.config.features.sidebar_hover_menu, |row| {
-                        row.on_hover(cx.listener(move |this, hovered: &bool, window, _| {
-                            this.hover_workspace(&hover_id, *hovered, window);
-                        }))
-                    })
+                    .when(
+                        selected && !closed_project && self.config.features.sidebar_hover_menu,
+                        |row| {
+                            row.on_hover(cx.listener(move |this, hovered: &bool, window, _| {
+                                this.hover_workspace(&hover_id, *hovered, window);
+                            }))
+                        },
+                    )
                     // Holding a press lifts the row for reordering. Another
                     // endpoint's rows would have to select it first.
-                    .when(selected, |row| {
+                    .when(selected && !closed_project, |row| {
                         row.on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -592,11 +694,22 @@ impl SheprdWindow {
                     } else {
                         Vec::new()
                     };
-                    // The note, ports and nested agents ride under their row as one
-                    // list item, so the drop preview still measures one height per
-                    // workspace.
-                    let element = if note_line.is_none() && ports.is_none() && agent_rows.is_empty()
-                    {
+                    // The origin, note, ports and nested agents ride under their
+                    // row as one list item, so the drop preview still measures
+                    // one height per workspace.
+                    let details = (origin_line.is_some() || note_line.is_some() || ports.is_some())
+                        .then(|| {
+                            let column = div().relative().w_full().flex_none().flex().flex_col();
+                            mark.apply(
+                                column,
+                                &format!("details-{endpoint_id}-{}", workspace.id),
+                                &look,
+                            )
+                            .children(origin_line)
+                            .children(note_line)
+                            .children(ports)
+                        });
+                    let element = if details.is_none() && agent_rows.is_empty() {
                         element
                             .when(gap > 0., |row| row.mt(px(gap)))
                             .when(shift != px(0.), |row| row.top(shift))
@@ -617,8 +730,7 @@ impl SheprdWindow {
                                     .flex_col()
                                     .w_full()
                                     .relative()
-                                    .children(note_line)
-                                    .children(ports)
+                                    .children(details)
                                     .children(agent_rows)
                                     // Last, so a selected nested agent's fill does
                                     // not hide it, as a row draws its guide over
@@ -636,15 +748,6 @@ impl SheprdWindow {
                     };
                 }
             }
-            // Agent rows come after every host: the panel interleaves them.
-            // Only a host the panel lists can make the view a filtered one.
-            if self.config.show_agents && endpoint.enabled {
-                filtered |= snapshot.is_some_and(|snapshot| snapshot.agent_view_label.is_some());
-            }
-        }
-        if agents_panel {
-            (agents, agent_count, highlighted[1]) =
-                self.append_agent_rows(agents, indicators, look, width, cx);
         }
         if sliding {
             window.request_animation_frame();
@@ -673,305 +776,141 @@ impl SheprdWindow {
         let pinned_host = sticky::pinned(&headers)
             .filter(|_| device_plan.is_none() && !unfolding)
             .and_then(|pinned| self.pinned_host_row(pinned, look, width, cx));
-        // Follow the selection, but only once a frame has measured the viewport:
-        // the handle resolves the request against the previous frame's bounds, so
-        // an unmeasured list would scroll to a meaningless offset. Recording what
-        // was revealed keeps later frames from undoing the user's own scrolling.
-        for (list, row) in highlighted.iter().enumerate() {
-            let Some(row) = *row else { continue };
-            if self.sidebar_revealed[list].get() != Some(row)
-                && self.sidebar_scroll[list].bounds().size.height > px(0.)
-            {
-                let scroll = &self.sidebar_scroll[list];
-                let cover = if list == 0 { cover } else { px(0.) };
-                let visible = scroll.bounds_for_item(row).is_some_and(|bounds| {
-                    let offset = scroll.offset().y;
-                    bounds.bottom() + offset > scroll.bounds().top() + cover
-                        && bounds.top() + offset < scroll.bounds().bottom()
-                });
-                // Even a partially visible worktree is already seen. GPUI's
-                // reveal also moves clipped rows, so only request it off-screen.
-                if !visible {
-                    scroll.scroll_to_item(row);
-                    // The scroll lands in prepaint, after this render pinned a
-                    // header for the old offset, and puts a row from above at
-                    // the top edge, under the pinned header. Another frame pins
-                    // for the new offset and moves the row out from under it.
-                    if list == 0 && headed {
-                        window.request_animation_frame();
-                        self.sidebar_pin_reveal.set(Some(row));
-                    }
-                }
-                self.sidebar_revealed[list].set(Some(row));
-            }
-        }
-        if agent_count == 0 {
-            agents = agents.child(
-                div()
-                    .px(px(content_x))
-                    .text_color(rgb(theme.muted))
-                    .truncate()
-                    .child(label_text(&if filtered {
-                        fl!("sidebar-no-matching-agents")
-                    } else {
-                        fl!("sidebar-no-agents")
-                    })),
-            );
-        }
-        div()
-            .id("sidebar")
-            .debug_selector(|| "sidebar".into())
-            .role(Role::Navigation)
-            .aria_label(fl!("sidebar-label"))
-            .relative()
-            .w(px(width))
-            .flex_none()
-            .h_full()
-            .min_h_0()
-            .overflow_hidden()
+        self.reveal_sidebar_row(0, highlighted, cover, headed, window);
+        let spaces = div()
+            .debug_selector(|| "spaces-section".into())
             .flex()
             .flex_col()
-            .text_font(font)
-            .text_size(px(font.size))
-            .line_height(px(line_height(font)))
-            .text_color(rgb(theme.foreground))
-            .bg(self.fill().panel(theme.sidebar_background()))
-            .border_e(px(1.))
-            .border_color(rgb(theme.active))
-            // Zero flex bases keep long workspace lists from displacing agents.
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            // With search on, the heading is its field. Beside it,
+            // the button that collapses every host.
             .child(
                 div()
-                    .debug_selector(|| "spaces-section".into())
+                    .row()
+                    .items_center()
+                    .child(
+                        searchable
+                            .then_some(super::search::Heading::Spaces)
+                            .or(tree_search.then_some(super::search::Heading::DeviceTree))
+                            .and_then(|heading| self.search_heading(heading, look, window, cx))
+                            .unwrap_or_else(|| {
+                                let (key, label) = if devices {
+                                    ("devices", fl!("sidebar-header-devices"))
+                                } else {
+                                    ("spaces", fl!("sidebar-header-spaces"))
+                                };
+                                header(key, &label, font, theme, look)
+                            })
+                            .flex_1()
+                            .min_w_0(),
+                    )
+                    .children(self.fold_hosts_button(look, cx)),
+            )
+            .children(headed.then(|| self.tag_switch(cx)).flatten())
+            // The wrapper clips the pinned header as the next host's
+            // pushes it up, so it never paints over the title above.
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
-                    .flex_1()
-                    .map(|mut section| {
-                        section.style().flex_grow = Some(if agents_panel { split } else { 1. });
-                        section
-                    })
-                    .min_h_0()
                     .overflow_hidden()
-                    // With search on, the heading is its field. Beside it,
-                    // the button that collapses every host.
-                    .child(
-                        div()
-                            .row()
-                            .items_center()
-                            .child(
-                                searchable
-                                    .then_some(super::search::Heading::Spaces)
-                                    .or(tree_search.then_some(super::search::Heading::DeviceTree))
-                                    .and_then(|heading| {
-                                        self.search_heading(heading, look, window, cx)
-                                    })
-                                    .unwrap_or_else(|| {
-                                        let (key, label) = if devices {
-                                            ("devices", fl!("sidebar-header-devices"))
-                                        } else {
-                                            ("spaces", fl!("sidebar-header-spaces"))
-                                        };
-                                        header(key, &label, font, theme, look)
-                                    })
-                                    .flex_1()
-                                    .min_w_0(),
-                            )
-                            .children(self.fold_hosts_button(look, cx)),
-                    )
-                    .children(headed.then(|| self.tag_switch(cx)).flatten())
-                    // The wrapper clips the pinned header as the next host's
-                    // pushes it up, so it never paints over the title above.
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .map(|list| match search {
-                                Some(results) => list.child(results),
-                                None => list
-                                    .child(spaces)
-                                    .children(pinned_host.map(crate::mark_layer::covering)),
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .h(px(line_height(font) + 2. * layout.footer_padding()))
-                            .px(px(content_x))
-                            .row()
-                            .items_center()
-                            // Menu hugs the sidebar's edge, as in the terminal client.
-                            .justify_between()
-                            .text_color(rgb(theme.muted))
-                            .gap(px(20.))
-                            .child(
-                                div()
-                                    .id("new-workspace")
-                                    .map(|button| {
-                                        self.sidebar_button(button, fl!("sidebar-new-workspace"))
-                                    })
-                                    .cursor_pointer()
-                                    .hover(|s| s.text_color(rgb(theme.foreground)))
-                                    .child(fl!("sidebar-new"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.command(Command::Workspace, window, cx)
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("sidebar-menu")
-                                    .debug_selector(|| "sidebar-menu".into())
-                                    .map(|button| {
-                                        self.sidebar_button(button, fl!("sidebar-menu-label"))
-                                    })
-                                    .cursor_pointer()
-                                    .hover(|s| s.text_color(rgb(theme.foreground)))
-                                    .child(label_text(&fl!("sidebar-menu")))
-                                    .on_click(cx.listener(
-                                        |this, event: &ClickEvent, window, cx| {
-                                            this.menu.anchor = event.position();
-                                            this.open_menu(window, cx);
-                                        },
-                                    )),
-                            ),
-                    ),
-            )
-            .when(agents_panel, |sidebar| {
-                sidebar.child(self.sidebar_split_edge(theme, cx)).child(
-                    div()
-                        .debug_selector(|| "agents-section".into())
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .map(|mut section| {
-                            section.style().flex_grow = Some(1. - split);
-                            section
-                        })
-                        .min_h_0()
-                        .overflow_hidden()
-                        // A plugin view on any listed host, or a picked
-                        // group, filters the rows, so the header stays to
-                        // say so.
-                        .when(self.config.show_agents_header || filtered, |section| {
-                            section.child(
-                                header("agents", &fl!("sidebar-header-agents"), font, theme, look)
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .row()
-                                            .min_w_0()
-                                            .gap(px(look.density.gap()))
-                                            .children(agents_group(self, cx))
-                                            .child(agents_sort(self, cx)),
-                                    ),
-                            )
-                        })
-                        .child(agents),
-                )
-            })
-            .children(self.render_mod_sidebar_sections(cx))
-            .map(|sidebar| {
-                if self.device_footer_shown() {
-                    sidebar.child(self.render_device_footer(cx))
-                } else {
-                    sidebar.child(self.render_sessions_anchor())
-                }
-            })
-            .child(self.sidebar_width_edge(width, cx))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        // Capture globally so dragging continues outside the narrow divider,
-                        // and terminal handlers never receive the resize gesture's release.
-                        let moving = view.clone();
-                        let device_drop = device_plan.map(|plan| plan.drop);
-                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                            if phase == DispatchPhase::Capture {
-                                let _ = moving.update(cx, |this, cx| {
-                                    let scroll = this.sidebar_scroll[0].clone();
-                                    if this.move_workspace_drag(
-                                        event.position,
-                                        event.pressed_button == Some(MouseButton::Left),
-                                        |lift| {
-                                            reorder::resolve(
-                                                &drop_rows,
-                                                &drop_requests,
-                                                drop_dragged,
-                                                &scroll,
-                                                lift,
-                                            )
-                                        },
-                                        cx,
-                                    ) || this.move_device_drag(
-                                        event.position,
-                                        event.pressed_button == Some(MouseButton::Left),
-                                        device_drop.as_ref(),
-                                        cx,
-                                    ) {
-                                        cx.stop_propagation();
-                                    } else if let Some(drag) = this.sidebar_drag {
-                                        match drag {
-                                            SidebarDrag::Width { start, width } => {
-                                                this.sidebar_width = Some(sidebar_width(
-                                                    // The edge is on the sidebar's end.
-                                                    Some(
-                                                        width
-                                                            + crate::direction::toward_end(
-                                                                f32::from(event.position.x) - start,
-                                                            ),
+                    .map(|list| match search {
+                        Some(results) => list.child(results),
+                        None => list
+                            .child(spaces)
+                            .children(pinned_host.map(crate::mark_layer::covering)),
+                    }),
+            );
+        let drag = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                // Capture globally so dragging continues outside the narrow divider,
+                // and terminal handlers never receive the resize gesture's release.
+                let moving = view.clone();
+                let device_drop = device_plan.map(|plan| plan.drop);
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = moving.update(cx, |this, cx| {
+                            let scroll = this.sidebar_scroll[0].clone();
+                            if this.move_workspace_drag(
+                                event.position,
+                                event.pressed_button == Some(MouseButton::Left),
+                                |lift| {
+                                    reorder::resolve(
+                                        &drop_rows,
+                                        &drop_requests,
+                                        drop_dragged,
+                                        &scroll,
+                                        lift,
+                                    )
+                                },
+                                cx,
+                            ) || this.move_device_drag(
+                                event.position,
+                                event.pressed_button == Some(MouseButton::Left),
+                                device_drop.as_ref(),
+                                cx,
+                            ) {
+                                cx.stop_propagation();
+                            } else if let Some(drag) = this.sidebar_drag {
+                                match drag {
+                                    SidebarDrag::Width { start, width } => {
+                                        this.sidebar_width = Some(sidebar_width(
+                                            // The edge is on the sidebar's end.
+                                            Some(
+                                                width
+                                                    + crate::direction::toward_end(
+                                                        f32::from(event.position.x) - start,
                                                     ),
-                                                    f32::from(window.viewport_size().width),
-                                                ));
-                                            }
-                                            SidebarDrag::Split => {
-                                                let footer = if this.device_footer_shown() {
-                                                    DEVICE_FOOTER_HEIGHT
-                                                } else {
-                                                    0.
-                                                };
-                                                let height =
-                                                    (f32::from(bounds.size.height) - 6. - footer)
-                                                        .max(1.);
-                                                this.sidebar_split = Some(
-                                                    ((f32::from(
-                                                        event.position.y - bounds.origin.y,
-                                                    ) - 3.)
-                                                        / height)
-                                                        .clamp(0.1, 0.9),
-                                                );
-                                            }
-                                        }
-                                        cx.stop_propagation();
-                                        cx.notify();
+                                            ),
+                                            f32::from(window.viewport_size().width),
+                                        ));
                                     }
-                                });
+                                    SidebarDrag::Split => {
+                                        let footer = if this.device_footer_shown() {
+                                            DEVICE_FOOTER_HEIGHT
+                                        } else {
+                                            0.
+                                        };
+                                        let height =
+                                            (f32::from(bounds.size.height) - 6. - footer).max(1.);
+                                        this.sidebar_split = Some(
+                                            ((f32::from(event.position.y - bounds.origin.y) - 3.)
+                                                / height)
+                                                .clamp(0.1, 0.9),
+                                        );
+                                    }
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
                             }
                         });
-                        let released = view.clone();
-                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                            if phase == DispatchPhase::Capture && event.button == MouseButton::Left
-                            {
-                                let _ = released.update(cx, |this, cx| {
-                                    // A lifted row's release is its drop, not a click.
-                                    if this.release_workspace_drag(cx)
-                                        || this.release_device_drag(cx)
-                                    {
-                                        cx.stop_propagation();
-                                    } else if this.sidebar_drag.take().is_some() {
-                                        this.save_chrome();
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }
-                                });
+                    }
+                });
+                let released = view.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        let _ = released.update(cx, |this, cx| {
+                            // A lifted row's release is its drop, not a click.
+                            if this.release_workspace_drag(cx) || this.release_device_drag(cx) {
+                                cx.stop_propagation();
+                            } else if this.sidebar_drag.take().is_some() {
+                                this.save_chrome();
+                                cx.stop_propagation();
+                                cx.notify();
                             }
                         });
-                    },
-                )
-                .absolute()
-                .size_full(),
-            )
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full();
+        (spaces, drag.into_any_element())
     }
 }

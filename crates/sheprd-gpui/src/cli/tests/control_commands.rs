@@ -34,7 +34,7 @@ fn global_options_apply_anywhere_after_the_command() {
     // A bare family runs its listing.
     assert_eq!(
         command(&["tab"]),
-        ControlCommand::Tab(control::TabCommand::List)
+        ControlCommand::Tab(control::TabCommand::List { workspace: false })
     );
     assert_eq!(
         parse(&["window", "--window"]).unwrap_err(),
@@ -297,6 +297,25 @@ fn an_events_cursor_names_its_app_run() {
         parse(&["events", "--after", "x:1"]).unwrap_err(),
         CliError::InvalidValue("--after")
     );
+}
+
+#[test]
+fn pause_commands() {
+    assert_eq!(
+        command(&["host", "pause", "studio"]),
+        ControlCommand::Host(control::HostCommand::Pause {
+            host: "studio".into(),
+            paused: true
+        })
+    );
+    assert_eq!(
+        command(&["host", "resume", "ssh:abc"]),
+        ControlCommand::Host(control::HostCommand::Pause {
+            host: "ssh:abc".into(),
+            paused: false
+        })
+    );
+    assert!(parse(&["host", "pause"]).is_err());
 }
 
 #[test]

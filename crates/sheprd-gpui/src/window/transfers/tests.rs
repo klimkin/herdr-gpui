@@ -26,6 +26,7 @@ mod completion;
 #[cfg(windows)]
 mod covered_pages;
 mod en_xa;
+mod hidden_pane;
 mod progress;
 mod taskbar;
 
@@ -219,6 +220,12 @@ impl Peer {
         // reader keep the old inbox, so their late failure cannot hold or
         // overwrite the one tests drive, as a plain disconnect would allow.
         view.endpoints[0].connection.detach(false);
+        view.endpoints[0].connection.api_stream = Some(Arc::new(|| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "mock peer has no api socket",
+            ))
+        }));
         view.endpoints[0].connection.handle = Some(self.client.handle.clone());
         view.endpoints[0].connection.target = ConnectTarget::Ssh {
             target: HOST.into(),

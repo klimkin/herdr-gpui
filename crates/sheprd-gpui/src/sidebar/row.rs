@@ -8,7 +8,7 @@ use super::{
     ARROW_RESERVE, ICON_RESERVE, STATUS_WIDTH,
     agents::{Indicators, status_indicator},
     cell::{RowContext, RowState},
-    glyph_width, line_height, scaled, segment_budgets,
+    glyph_width, line_height, repository, scaled, segment_budgets,
     tokens::ResolvedToken,
 };
 use crate::config::{FontConfig, Theme};
@@ -22,7 +22,7 @@ mod badge;
 mod configured;
 
 pub(crate) use badge::compact;
-pub(super) use badge::{Counts, PrBadge, RowBadge, Upstream};
+pub(super) use badge::{Counts, PrBadge, RowBadge, Upstream, visible_chars};
 use configured::configured_lines;
 pub(crate) use configured::styled;
 pub(super) use configured::{
@@ -30,7 +30,7 @@ pub(super) use configured::{
 };
 
 /// What a row shows in its leading icon slot: a repository owner's avatar when
-/// one is cached, the GitHub mark while it is not, an empty slot for a folder
+/// one is cached, a letter tile while it is not, an empty slot for a folder
 /// that is not a Git checkout, so its name lines up with the rows around it,
 /// and nothing for a row that reserves no slot at all: a child row, or any
 /// row while the repository icons are turned off. A linked worktree that is
@@ -39,23 +39,39 @@ pub(super) use configured::{
 pub(super) enum RowIcon {
     None,
     Blank,
-    Mark,
-    Avatar(Arc<Image>),
+    Repository {
+        image: Option<Arc<Image>>,
+        tile: repository::Tile,
+    },
     Worktree(u32),
 }
 
 impl RowIcon {
     /// Whether the slot shows something; a blank one only keeps the room.
     pub(super) fn draws(&self) -> bool {
-        matches!(self, Self::Mark | Self::Avatar(_) | Self::Worktree(_))
+        matches!(self, Self::Repository { .. } | Self::Worktree(_))
     }
 
-    fn slot(self, key: &str, font: &FontConfig, color: u32) -> Div {
+    pub(super) fn repository(name: &str, image: Option<Arc<Image>>, theme: &Theme) -> Self {
+        Self::Repository {
+            image,
+            tile: repository::Tile::new(name, theme),
+        }
+    }
+
+    fn slot(self, key: &str, font: &FontConfig) -> Div {
         let probe = match self {
             Self::Worktree(_) => "worktree-icon",
             _ => "github",
         };
-        let size = scaled(font, 12.);
+        let size = scaled(
+            font,
+            if matches!(self, Self::Worktree(_)) {
+                12.
+            } else {
+                16.
+            },
+        );
         div()
             .debug_selector(|| format!("{probe}-{key}"))
             .absolute()
@@ -64,25 +80,31 @@ impl RowIcon {
             .size(px(size))
             .flex_none()
             .overflow_hidden()
-            .child(self.element(color))
+            .child(self.element(size))
     }
 
     /// The icon filling its parent, or nothing for rows without one. An
-    /// avatar still loading or failing to decode shows the mark instead.
-    pub(super) fn element(self, color: u32) -> AnyElement {
+    /// avatar still loading or failing to decode shows its letter tile instead.
+    pub(super) fn element(self, size: f32) -> AnyElement {
         match self {
             Self::None | Self::Blank => Empty.into_any_element(),
-            Self::Mark => github_mark(color).size_full().into_any_element(),
             Self::Worktree(hue) => svg()
                 .path("icons/git-branch.svg")
                 .size_full()
                 .text_color(rgb(hue))
                 .into_any_element(),
-            Self::Avatar(image) => img(image)
+            Self::Repository { image: None, tile } => tile.element(size),
+            Self::Repository {
+                image: Some(image),
+                tile,
+            } => img(image)
                 .size_full()
                 .rounded_full()
-                .with_fallback(move || github_mark(color).size_full().into_any_element())
-                .with_loading(move || github_mark(color).size_full().into_any_element())
+                .with_fallback({
+                    let tile = tile.clone();
+                    move || tile.element(size)
+                })
+                .with_loading(move || tile.element(size))
                 .into_any_element(),
         }
     }
@@ -450,8 +472,17 @@ pub(super) fn row(
     let leading_icon = leading_status(lines);
     let show_status = !configured || leading_icon.is_some() || removing;
     let status_text = status_text.filter(|_| !configured);
+    // An agent with nothing to say below its name, such as one nested under
+    // the workspace that names its place, takes one line.
+    let show_detail = match kind {
+        RowKind::Agent(_) => !detail.is_empty(),
+        RowKind::Workspace if tree == RowTree::None => layout.workspace_details(),
+        RowKind::Workspace => layout.child_details(),
+    };
     let text_lines = if configured {
-        let badge_lines = badge.as_ref().map_or(0, |badge| badge.lines(&layout));
+        let badge_lines = badge
+            .as_ref()
+            .map_or(0, |badge| badge.lines(&layout, show_detail));
         lines.len().max(badge_lines)
     } else {
         0
@@ -462,13 +493,6 @@ pub(super) fn row(
     // Content starts below the highlight's edge, which sits half the row
     // spacing in from the row's own.
     let content_top = vertical_padding + look.spacing() / 2.;
-    // An agent with nothing to say below its name, such as one nested under
-    // the workspace that names its place, takes one line.
-    let show_detail = match kind {
-        RowKind::Agent(_) => !detail.is_empty(),
-        RowKind::Workspace if tree == RowTree::None => layout.workspace_details(),
-        RowKind::Workspace => layout.child_details(),
-    };
     let (name_color, weight, detail_color) = row_text(kind, focused, theme);
     let name_color = if teleported {
         left_behind(name_color, theme)
@@ -479,7 +503,6 @@ pub(super) fn row(
         RowIcon::None => 0.,
         _ => scaled(font, ICON_RESERVE),
     };
-    let muted = theme.muted;
     let status_width = indicators.width(font);
     let extra_status_width = status_width - STATUS_WIDTH;
     let indent = cx.nest
@@ -500,17 +523,26 @@ pub(super) fn row(
     // Narrow sidebars and large fonts can leave less room than a badge needs.
     // Clip its column within the row rather than painting over the terminal.
     let badge_width = badge.as_ref().map_or(0., |badge| {
-        badge.width(font, &layout).min((available - gap).max(0.))
+        badge
+            .width(font, &layout, show_detail)
+            .min((available - gap).max(0.))
     });
     // The label's first line yields only the badge's first line; the counts
     // under it take their room from the second line. A fold chevron is a
     // click target as tall as the row, so beside one the label still yields
     // the whole column.
-    let hanging = badge.as_ref().filter(|_| arrow.is_none());
+    let inline_counts = !show_detail
+        && badge
+            .as_ref()
+            .and_then(|badge| badge.shown_counts(&layout))
+            .is_some();
+    let hanging = badge.as_ref().filter(|_| arrow.is_none() && !inline_counts);
     let badge_first = hanging.map_or(badge_width, |badge| {
         badge.first_width(font, &layout).min(badge_width)
     });
-    let counts_reserve = hanging
+    let counts_reserve = (!inline_counts)
+        .then_some(hanging)
+        .flatten()
         .map(|badge| badge.counts_width(font, &layout).min(badge_width))
         .filter(|width| *width > 0.)
         .map_or(0., |width| width + gap);
@@ -653,7 +685,7 @@ pub(super) fn row(
                                     line.child(agent_mark(key, icon, agent_size, name_color, font))
                                 })
                                 .when(workspace_icon.draws(), |title| {
-                                    title.child(workspace_icon.slot(key, font, muted))
+                                    title.child(workspace_icon.slot(key, font))
                                 })
                                 .child(
                                     name_line(
@@ -751,7 +783,7 @@ pub(super) fn row(
         // The collapse column comes first so the badge can hug the row's edge.
         .when_some(arrow, |row, arrow| row.child(arrow))
         .when_some(badge, |row, badge| {
-            let element = badge.element(key, badge_width, font, theme, &layout);
+            let element = badge.element(key, badge_width, font, theme, &layout, show_detail);
             if badge_first >= badge_width {
                 return row.child(element);
             }

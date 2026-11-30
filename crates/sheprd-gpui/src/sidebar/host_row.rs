@@ -50,7 +50,7 @@ impl SheprdWindow {
     pub(super) fn host_row(
         &self,
         endpoint: &Endpoint,
-        selected: bool,
+        (selected, mark): (bool, wash::HostMark),
         look: SidebarLook,
         width: f32,
         pinned: bool,
@@ -104,10 +104,15 @@ impl SheprdWindow {
                 );
                 (width, gauges, reading)
             });
-        // The Devices layout counts the agents listed under the header.
-        let working = (!self.config.layout.mode.lists_workspaces())
-            .then(|| self.working_summary(endpoint))
-            .flatten();
+        // The Devices layout counts the agents listed under the header; a
+        // paused device says so instead, as it has none to count.
+        let working = if endpoint.enabled {
+            (!self.config.layout.mode.lists_workspaces())
+                .then(|| self.working_summary(endpoint))
+                .flatten()
+        } else {
+            Some(crate::i18n::fl!("sidebar-host-paused"))
+        };
         let working_width = working.as_ref().map_or(0., |text| {
             text.chars().count() as f32 * super::metrics::glyph_width(font) + host_gap
         });
@@ -198,12 +203,6 @@ impl SheprdWindow {
             // hover group.
             // A carried header is a card lifted over the headers it passes.
             .map(|row| {
-                let mark = wash::HostMark::resolve(
-                    &self.config.sidebar_style,
-                    &endpoint.label,
-                    selected,
-                    theme,
-                );
                 let key = format!("{prefix}host-{endpoint_id}");
                 if !pinned
                     && self
@@ -506,9 +505,11 @@ impl SheprdWindow {
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
         let endpoint = self.endpoints.get(pinned.host)?;
+        let selected = pinned.host == self.selected_endpoint;
+        let host_mark = self.sidebar_host_marks();
         let row = self.host_row(
             endpoint,
-            pinned.host == self.selected_endpoint,
+            (selected, host_mark(endpoint, selected)),
             look,
             width,
             true,

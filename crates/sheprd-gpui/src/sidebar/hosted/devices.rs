@@ -4,8 +4,10 @@
 //! Rows come from each device's sessions, as the window's own sidebar reads
 //! them: Herdr 1's workspaces, then those the app keeps for herdr-core.
 
-use super::{hex, load_state, status_name};
+use super::{hex, status_name};
+use crate::sidebar::{cell::Fold, repository};
 use crate::{
+    config::status_bar::Detail,
     endpoint::Endpoint,
     session_model::Sessions,
     sidebar::workspaces::{
@@ -49,6 +51,7 @@ impl SheprdWindow {
             // A sum, so the sets' order does not count.
             stamp = stamp.wrapping_add(hasher.finish());
         };
+        let host_mark = self.sidebar_host_marks();
         for (index, endpoint) in self.endpoints.iter().enumerate() {
             let live = if index == self.selected_endpoint {
                 &self.live
@@ -65,6 +68,8 @@ impl SheprdWindow {
                     &endpoint.id,
                     endpoint.collapsed,
                     endpoint.enabled,
+                    host_mark(endpoint, index == self.selected_endpoint),
+                    self.config.show_repository_icons,
                     snapshot,
                 )
                     .hash(hasher);
@@ -91,6 +96,7 @@ impl SheprdWindow {
     /// Each device the sidebar lists, in its order, with its rows.
     pub(super) fn hosted_devices(&self, cx: &App) -> Vec<Value> {
         let multi = self.endpoints.len() > 1;
+        let host_mark = self.sidebar_host_marks();
         self.displayed_devices()
             .into_iter()
             .filter(|(_, endpoint)| self.device_visible(&endpoint.id))
@@ -98,27 +104,49 @@ impl SheprdWindow {
                 let selected = index == self.selected_endpoint;
                 let live = if selected { &self.live } else { &endpoint.live };
                 let host = crate::usage::Host::load_of(&endpoint.connection.target);
-                let reading = host
+                // As the classic row: CPU and memory, and the GPU's line when
+                // the sidebar shows it. `sidebar_load` chooses shares beside
+                // the name, or lines under it with their graphs.
+                let detail = self.config.sidebar_load;
+                let (load, gpu) = (
+                    self.config.show_system_load.then_some(detail),
+                    self.config.show_sidebar_gpu_load.then_some(detail),
+                );
+                let load = host
                     .as_ref()
-                    .filter(|_| self.config.show_system_load)
+                    .filter(|_| load.is_some() || gpu.is_some())
                     .and_then(|host| self.system_load.get(host))
-                    .and_then(|load| load.latest().copied());
+                    .map(|reading| crate::system_load::host_load(reading, &self.theme, load, gpu));
                 let folded = multi && endpoint.collapsed;
-                let sessions = self.sessions(index);
+                let sessions = self.sidebar_sessions(index, cx);
                 let rows = if folded {
                     Vec::new()
                 } else {
                     self.hosted_rows(index, endpoint, &sessions, cx)
                 };
+                let mark = host_mark(endpoint, selected);
+                #[cfg(feature = "moonframe")]
+                let groups = super::group_actions::for_endpoint(endpoint, cx).map(|groups| groups.entries().iter().map(|group| {
+                    let hue = f32::from((group.id.as_u128() >> 112) as u16) / 65_536.;
+                    let rgb = gpui::Rgba::from(gpui::Hsla { h: hue, s: 0.65, l: 0.55, a: 1. });
+                    json!({"id":group.id, "name":group.name, "folded":group.folded,"color":hex(self.theme.ink(u32::from(rgb) >> 8))})
+                }).collect::<Vec<_>>());
+                #[cfg(not(feature = "moonframe"))]
+                let groups: Option<Vec<Value>> = None;
                 json!({
+                    "wash": mark.wash.map(|wash| format!("#{:06x}{:02x}", wash.color, wash.alpha)),
+                    "opacity": mark.opacity(),
                     "collapsed": folded,
                     "connected": live.status.is_connected(),
                     "enabled": endpoint.enabled,
                     "id": endpoint.id,
                     "label": endpoint.label,
-                    "load": reading.as_ref().map(|reading| load_state(Some(reading))),
+                    "load": load,
+                    // Whether the load takes lines of its own under the name.
+                    "load_lines": detail == Detail::Detailed,
                     "removing": self.device_removing(endpoint),
                     "search": search_rows(endpoint, &sessions, cx),
+                    "project_groups": groups,
                     "selected": selected,
                     "workspaces": rows,
                 })
@@ -133,7 +161,7 @@ impl SheprdWindow {
             return Vec::new();
         };
         let none = HashSet::new();
-        let sessions = self.sessions(self.selected_endpoint);
+        let sessions = self.sidebar_sessions(self.selected_endpoint, cx);
         let silenced = self.silenced(endpoint, cx);
         let kept_front = self.kept_in_front();
         let mut number = 0;
@@ -203,7 +231,16 @@ impl SheprdWindow {
             let front = selected
                 .then(|| Sessions::front_of(keeper, session, kept_front))
                 .flatten();
-            for (row, child, group) in visible_workspace_entries(&session.workspaces, collapsed) {
+            let folder_statuses = crate::sidebar::workspaces::FolderStatuses::of(
+                &session.workspaces,
+                collapsed,
+                &self.config.sidebar_style.workspace_groups,
+            );
+            for (row, child, group) in visible_workspace_entries(
+                &session.workspaces,
+                collapsed,
+                &self.config.sidebar_style.workspace_groups,
+            ) {
                 let workspace = &session.workspaces[row];
                 number += 1;
                 let place = Place {
@@ -215,7 +252,12 @@ impl SheprdWindow {
                     focused: front == Some(workspace.id.as_str()),
                     number,
                     status: if self.config.usage.inline {
-                        displayed_workspace_status(&session.workspaces, workspace, collapsed)
+                        displayed_workspace_status(
+                            &session.workspaces,
+                            workspace,
+                            collapsed,
+                            &folder_statuses,
+                        )
                     } else {
                         workspace.status
                     },
@@ -228,6 +270,16 @@ impl SheprdWindow {
 
     /// One row: what the window's row shows, its device, and its fold.
     fn hosted_row(&self, workspace: &Workspace, child: bool, place: &Place<'_>, cx: &App) -> Value {
+        let origin = self
+            .workspace_origin(place.index, workspace, cx)
+            .map(|origin| {
+                json!({
+                    "kind": origin.kind.as_str(),
+                    "identifier": origin.identifier,
+                    "title": origin.title,
+                })
+            });
+        let retained = self.is_closed_project_row(&place.endpoint.id, &workspace.id, cx);
         let note = workspace_note(
             workspace,
             crate::worktree_notes::Notes::of(cx),
@@ -249,16 +301,47 @@ impl SheprdWindow {
         );
         let (ahead, behind) = workspace.ahead_behind.unwrap_or((0, 0));
         let tree = workspace.worktree.as_ref();
+        let tile = repository::name(workspace)
+            .filter(|_| self.config.show_repository_icons)
+            .map(|name| {
+                let tile = repository::Tile::new(name, &self.theme);
+                json!({
+                    "letters": tile.letters.as_str(),
+                    "background": hex(tile.background),
+                    "foreground": hex(tile.foreground),
+                })
+            });
         let counts = badge.as_ref().and_then(|badge| badge.counts.as_ref());
         let pr = badge.as_ref().and_then(|badge| badge.pr.as_ref());
+        let collapsed = place
+            .group
+            .as_ref()
+            .is_some_and(|key| place.collapsed.contains(key));
+        #[cfg(feature = "moonframe")]
+        let group = super::group_actions::for_endpoint(place.endpoint, cx);
+        #[cfg(feature = "moonframe")]
+        let project_key = group.and_then(|_| super::group_actions::project_key(workspace));
+        #[cfg(feature = "moonframe")]
+        let (membership, session) = (
+            group.and_then(|g| g.group_of(project_key?)),
+            group.and_then(|g| g.workspace_group(std::path::Path::new(&workspace.cwd))),
+        );
+        #[cfg(not(feature = "moonframe"))]
+        let (membership, session): (Option<uuid::Uuid>, Option<uuid::Uuid>) = (None, None);
+        #[cfg(not(feature = "moonframe"))]
+        let project_key: Option<&str> = None;
         json!({
+            "project_key": project_key,
+            "local_folder": (place.endpoint.id == crate::endpoint::LOCAL && !place.endpoint.connection.target.is_remote() && (workspace.keeper == Keeper::App || self.local_git_endpoint(place.index)) && !retained).then_some(&workspace.cwd),
+            "project_group": membership, "group_session": session,
             "added": counts.map(|counts| counts.additions.clone()),
             "agent_status": status_name(place.status),
             "ahead": ahead,
             "behind": behind,
             "branch": workspace.branch,
             "child": child,
-            "collapsed": place.group.as_ref().is_some_and(|key| place.collapsed.contains(key)),
+            "collapsed": collapsed,
+            "fold_glyph": place.group.as_ref().map(|_| Fold::glyph(collapsed)),
             "dirty": badge.as_ref().is_some_and(|badge| badge.dirty),
             "endpoint": place.endpoint.id,
             "focused": place.focused,
@@ -271,12 +354,15 @@ impl SheprdWindow {
             "muted": place.muted,
             "note": note,
             "number": place.number,
+            "origin": origin,
             "pr": pr.map(|pr| pr.number.clone()),
             // The number's color says the pull request's state, as the row's
             // own badge does.
             "pr_color": pr.map(|pr| hex(pr.color)),
+            "retained": retained,
             "removed": counts.map(|counts| counts.deletions.clone()),
             "repo": tree.map(|tree| tree.label.clone()),
+            "repo_tile": tile,
             "repo_key": tree.map(|tree| tree.key.clone()),
             "teleported": badge.as_ref().is_some_and(|badge| badge.teleported),
         })

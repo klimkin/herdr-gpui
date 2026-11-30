@@ -7,17 +7,23 @@ mod dispatch;
 mod kept;
 mod kept_worktrees;
 pub(super) mod popover;
+mod removal_progress;
 mod render;
 mod requests;
+mod retained;
 mod reuse;
 #[cfg(feature = "cloud")]
 mod sandbox_images;
 mod scripts;
+mod source;
+mod target;
 
 pub(super) use kept_worktrees::Ask;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use kept_worktrees::Landing as KeptLanding;
 pub(crate) use kept_worktrees::{KeptDone, remove_kept_checkout_on};
+use source::left_checkout;
+pub(super) use source::{Source, known_worktree};
 
 use super::{Page, WorkspaceAction, WorkspaceMenuAction, state::Deletion};
 use crate::{SheprdWindow, dialog_input::DialogInput, i18n::fl};
@@ -27,59 +33,7 @@ use sheprd_client::{
     Method,
     protocol::{ClientShellSnapshot, ClientShellWorkspace, ClientShellWorktree},
 };
-
-pub(crate) struct WorkspaceTarget {
-    pub(super) boot_id: String,
-    pub(super) id: String,
-    pub(super) label: String,
-    pub(super) worktree: Option<ClientShellWorktree>,
-    pub(super) close_members: Vec<String>,
-    /// Whether linked worktrees of this parent's repository are open, so its
-    /// row folds a group even when another parent closes on its own.
-    pub(super) heads_group: bool,
-    pub(super) branch: Option<String>,
-    /// The branch a new worktree starts from, when it is not this checkout's
-    /// `HEAD`: a linked checkout asks its main checkout, the only source the
-    /// daemon accepts, to branch from the linked checkout's branch instead.
-    pub(super) base: Option<String>,
-    /// How worktree requests name the repository to the daemon.
-    pub(super) source: Source,
-    /// Who carries out what the menu asks: Herdr 1's daemon, or the app for
-    /// a workspace it keeps for Herdr 2 (`kept.rs`).
-    pub(super) keeper: sheprd_session::Keeper,
-    /// Whether the user muted the workspace's notifications when the menu
-    /// opened, which picks what the toggle in its header does.
-    pub(super) muted: bool,
-}
-
-/// How a worktree request tells the daemon which repository it is for.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Source {
-    /// By workspace: the daemon branches the repository it keeps for it.
-    Workspace,
-    /// By directory, which the daemon resolves to its repository. Herdr keeps
-    /// the repository a workspace was first given while its directory, and the
-    /// label drawn from it, follow the shell: a workspace Teleport opened on
-    /// one repository whose shell then moved into another would otherwise
-    /// branch the first one under the second one's name.
-    Directory(String),
-    /// A repository's main checkout directory, for a linked checkout whose
-    /// only open main checkout's shell has wandered off: the daemon refuses
-    /// a linked checkout as a source. Its Git directory, with the linked
-    /// checkout's branch, is what lookups read, since the main checkout's
-    /// reported branch is of the repository its shell moved to.
-    Repository { root: String, key: String },
-}
-
-impl Source {
-    fn of(workspace: &ClientShellWorkspace) -> Self {
-        if left_checkout(workspace) {
-            Self::Directory(workspace.new_workspace_cwd.clone())
-        } else {
-            Self::Workspace
-        }
-    }
-}
+pub(crate) use target::WorkspaceTarget;
 
 impl WorkspaceTarget {
     pub(super) fn new(snapshot: &ClientShellSnapshot, workspace: &ClientShellWorkspace) -> Self {
@@ -89,21 +43,32 @@ impl WorkspaceTarget {
             label: workspace.label.clone(),
             worktree: known_worktree(workspace),
             close_members: close_members(snapshot, workspace),
-            heads_group: heads_group(snapshot, workspace),
+            fold_key: None,
             branch: workspace.branch.clone(),
             base: None,
-            source: Source::of(workspace),
+            source: Source::of(snapshot, workspace),
             keeper: sheprd_session::Keeper::Herdr1,
             muted: false,
+            retained: false,
         }
     }
 
     /// Whether `workspace` is still named the way this target names it. A
-    /// repository root stands for its main checkout only while that main
-    /// checkout is still away from it.
-    pub(super) fn addresses(&self, workspace: &ClientShellWorkspace) -> bool {
-        match (&self.source, Source::of(workspace)) {
-            (Source::Repository { .. }, Source::Directory(_)) => true,
+    /// linked checkout routed through a moved main checkout keeps targeting its
+    /// repository while that main checkout stays kept for it and away from it;
+    /// a main-checkout target itself must still resolve to the same source.
+    pub(super) fn addresses(
+        &self,
+        snapshot: &ClientShellSnapshot,
+        workspace: &ClientShellWorkspace,
+    ) -> bool {
+        match (&self.source, Source::of(snapshot, workspace)) {
+            (Source::Repository { key, .. }, Source::Directory(_)) if self.base.is_some() => {
+                workspace
+                    .worktree
+                    .as_ref()
+                    .is_some_and(|tree| tree.key == *key && !tree.is_linked_worktree)
+            }
             (source, current) => *source == current,
         }
     }
@@ -219,18 +184,14 @@ impl WorkspaceTarget {
                 .is_some_and(|tree| tree.key == *key && !tree.is_linked_worktree),
             _ => worktree.is_some() || workspace.branch.is_some(),
         };
-        if !self.can_create() || !self.addresses(workspace) || self.worktree != worktree || !named {
+        if !self.can_create()
+            || !self.addresses(snapshot, workspace)
+            || self.worktree != worktree
+            || !named
+        {
             return Err(crate::Error::WorkspaceRepositoryChanged);
         }
         Ok(())
-    }
-
-    /// The worktree key this workspace heads, when linked checkouts hang off it.
-    pub(super) fn group_key(&self) -> Option<&str> {
-        self.worktree
-            .as_ref()
-            .filter(|_| self.heads_group)
-            .map(|tree| tree.key.as_str())
     }
 
     pub(super) fn close_label(&self) -> Label {
@@ -349,25 +310,6 @@ impl NewWorktreeUnavailable {
     }
 }
 
-/// Whether `workspace` is a main checkout whose directory is no longer inside
-/// the repository Herdr keeps for it. A linked checkout's own path is not in
-/// the snapshot, so it is never judged.
-fn left_checkout(workspace: &ClientShellWorkspace) -> bool {
-    workspace.worktree.as_ref().is_some_and(|tree| {
-        !tree.is_linked_worktree
-            && crate::worktree::left_checkout(&tree.key, &workspace.new_workspace_cwd)
-    })
-}
-
-/// The repository `workspace` is in, as far as it can be trusted: none for a
-/// main checkout whose shell has left the repository Herdr keeps for it.
-pub(super) fn known_worktree(workspace: &ClientShellWorkspace) -> Option<ClientShellWorktree> {
-    workspace
-        .worktree
-        .clone()
-        .filter(|_| !left_checkout(workspace))
-}
-
 /// The workspace focused when the new worktree shortcut is pressed, once it
 /// is known to have a source for one.
 fn new_worktree_source(snapshot: &ClientShellSnapshot) -> Result<String, NewWorktreeUnavailable> {
@@ -460,21 +402,6 @@ fn close_members(snapshot: &ClientShellSnapshot, workspace: &ClientShellWorkspac
     members
 }
 
-/// Whether `workspace` is a parent with linked worktrees of its repository open.
-fn heads_group(snapshot: &ClientShellSnapshot, workspace: &ClientShellWorkspace) -> bool {
-    workspace
-        .worktree
-        .as_ref()
-        .filter(|tree| !tree.is_linked_worktree)
-        .is_some_and(|tree| {
-            snapshot.workspaces.iter().any(|w| {
-                w.worktree
-                    .as_ref()
-                    .is_some_and(|other| other.key == tree.key && other.is_linked_worktree)
-            })
-        })
-}
-
 impl SheprdWindow {
     /// The selected endpoint's workspace a workspace menu is open for. A
     /// hover menu can target a row that is not focused, so the row marks
@@ -516,6 +443,7 @@ impl SheprdWindow {
         let muted = self.muted_on_selected(crate::notification_mutes::Scope::Workspace, id, cx);
         self.menu.target = Some(WorkspaceTarget {
             muted,
+            fold_key: self.sidebar_fold_key(id, cx),
             ..WorkspaceTarget::new(snapshot, workspace)
         });
         self.menu.anchor = anchor;
@@ -648,6 +576,11 @@ impl SheprdWindow {
         let Some(target) = &self.menu.target else {
             return vec![];
         };
+        if target.retained {
+            let mut items: Vec<_> = self.workspace_fold_item(target).into_iter().collect();
+            items.push((WorkspaceMenuAction::RemoveProject, Label::REMOVE_PROJECT));
+            return items;
+        }
         if target.keeper == sheprd_session::Keeper::App {
             // Scripts run on the shown host, so only for a workspace it
             // keeps: remote ones through the host's POSIX shell, including
@@ -663,6 +596,7 @@ impl SheprdWindow {
                 self.checkpoint_checkout().is_some(),
                 self.fan_out_item(),
             );
+            items.extend(self.workspace_fold_item(target));
             items.extend(self.teleport_items());
             return items;
         }
@@ -711,14 +645,7 @@ impl SheprdWindow {
                 ));
             }
         }
-        // Only a workspace that heads a group of checkouts can fold anything.
-        if let Some(key) = target.group_key() {
-            items.push(if self.collapsed_repos_for_selection().contains(key) {
-                (WorkspaceMenuAction::Expand, Label::EXPAND_GROUP)
-            } else {
-                (WorkspaceMenuAction::Collapse, Label::COLLAPSE_GROUP)
-            });
-        }
+        items.extend(self.workspace_fold_item(target));
         if target.can_delete() {
             items.push((
                 Dialog(WorkspaceAction::DeleteWorktree),
@@ -726,6 +653,18 @@ impl SheprdWindow {
             ));
         }
         items
+    }
+
+    fn workspace_fold_item(
+        &self,
+        target: &WorkspaceTarget,
+    ) -> Option<(WorkspaceMenuAction, Label)> {
+        let key = target.fold_key.as_deref()?;
+        Some(if self.collapsed_repos_for_selection().contains(key) {
+            (WorkspaceMenuAction::Expand, Label::EXPAND_GROUP)
+        } else {
+            (WorkspaceMenuAction::Collapse, Label::COLLAPSE_GROUP)
+        })
     }
 
     /// The collapsed set the sidebar paints for the selected endpoint.
@@ -751,7 +690,7 @@ impl SheprdWindow {
             .menu
             .target
             .as_ref()
-            .and_then(|target| target.group_key())
+            .and_then(|target| target.fold_key.as_deref())
             .map(str::to_owned)
         else {
             return;
@@ -795,6 +734,9 @@ impl SheprdWindow {
         ) && let Some(target) = self.linked_new_worktree_target()
         {
             self.menu.target = Some(target);
+        }
+        if action == WorkspaceAction::Rename {
+            self.offer_naming(crate::naming::Field::Workspace);
         }
         let note = (action == WorkspaceAction::Note).then(|| self.note_draft(cx));
         let Some(target) = &self.menu.target else {
@@ -860,16 +802,24 @@ impl SheprdWindow {
             cx.notify();
             return;
         }
-        if action == WorkspaceAction::Close
-            && target.keeper == sheprd_session::Keeper::Herdr1
-            && let Some(snapshot) = &self.live.snapshot
-        {
-            self.menu.close_check = Some(super::workspace_close::CloseCheck::start(
-                snapshot,
-                target,
-                self.selected_endpoint == 0 && self.live.local_daemon_peer,
-                cx,
-            ));
+        if action == WorkspaceAction::Close {
+            use super::workspace_close::CloseCheck;
+            self.menu.close_check = if target.keeper == sheprd_session::Keeper::App {
+                Some(CloseCheck::start_kept(
+                    target,
+                    !self.selected_is_remote(),
+                    cx,
+                ))
+            } else {
+                self.live.snapshot.as_ref().map(|snapshot| {
+                    CloseCheck::start(
+                        snapshot,
+                        target,
+                        self.selected_endpoint == 0 && self.live.local_daemon_peer,
+                        cx,
+                    )
+                })
+            };
         }
         if action == WorkspaceAction::DeleteWorktree && target.keeper == sheprd_session::Keeper::App
         {
@@ -901,10 +851,38 @@ impl SheprdWindow {
             .into_iter()
             .map(|(action, _)| action)
             .collect();
-        if self.pr_profile().is_some() && self.menu.pr.value.is_some() {
+        if self.pr_signed_in() && self.menu.pr.value.is_some() {
             actions.push(WorkspaceMenuAction::PullRequest);
         }
         actions
+    }
+
+    /// The rows an explicit close would leave behind: the closed workspaces'
+    /// projects are forgotten and never retained, so the close removes them
+    /// from Spaces. Opening the folder again brings its row back.
+    fn drop_closed_rows(&self, cx: &mut Context<Self>) {
+        let Some(target) = &self.menu.target else {
+            return;
+        };
+        let endpoint = &self.endpoints[self.selected_endpoint];
+        if endpoint.id != crate::endpoint::LOCAL || endpoint.connection.target.is_remote() {
+            return;
+        }
+        let scope = crate::browser::scope(endpoint);
+        if let Some(snapshot) = &self.live.snapshot {
+            crate::browser::Store::update(cx, |store| {
+                for row in &snapshot.workspaces {
+                    if target.close_members.contains(&row.workspace_id) {
+                        store.suppress_project_close(
+                            &scope,
+                            &snapshot.boot_id,
+                            &row.workspace_id,
+                            &row.new_workspace_cwd,
+                        );
+                    }
+                }
+            });
+        }
     }
 
     pub(super) fn activate_workspace_menu(
@@ -914,6 +892,17 @@ impl SheprdWindow {
         cx: &mut Context<Self>,
     ) {
         match action {
+            WorkspaceMenuAction::RemoveProject => {
+                if let Some(target) = &self.menu.target {
+                    let endpoint = &self.endpoints[self.selected_endpoint];
+                    let scope = crate::browser::scope(endpoint);
+                    let id = target.id.clone();
+                    crate::browser::Store::update(cx, |store| {
+                        store.forget_closed_project(&scope, &id);
+                    });
+                }
+                self.dismiss_menu(window, cx);
+            }
             WorkspaceMenuAction::Dialog(action) => self.open_workspace_dialog(action, window, cx),
             WorkspaceMenuAction::Collapse | WorkspaceMenuAction::Expand => {
                 self.toggle_selected_group(cx)

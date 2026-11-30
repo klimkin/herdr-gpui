@@ -110,9 +110,9 @@ fn the_switch_narrows_the_list_and_keeps_the_device_on_screen(cx: &mut gpui::Tes
 #[gpui::test]
 fn stepping_through_workspaces_follows_the_sections(cx: &mut gpui::TestAppContext) {
     let (view, cx) = grouped_window(cx, &[("ssh:c", &["personal"]), ("ssh:a", &["work"])]);
-    let hosts = view.read_with(cx, |view, _| {
+    let hosts = view.read_with(cx, |view, cx| {
         let mut hosts: Vec<usize> = view
-            .sidebar_workspaces()
+            .sidebar_workspaces(cx)
             .into_iter()
             .map(|(host, _)| host)
             .collect();
@@ -146,8 +146,8 @@ fn a_section_folds_and_unfolds_from_its_heading(cx: &mut gpui::TestAppContext) {
     assert!(cx.debug_bounds("host-label-ssh:a").is_none());
     assert!(cx.debug_bounds("host-label-ssh:c").is_none());
     assert!(cx.debug_bounds("host-label-ssh:b").is_some());
-    let hosts = view.read_with(cx, |view, _| {
-        view.sidebar_workspaces()
+    let hosts = view.read_with(cx, |view, cx| {
+        view.sidebar_workspaces(cx)
             .iter()
             .map(|(host, _)| view.endpoints[*host].id.clone())
             .collect::<Vec<_>>()
@@ -227,4 +227,31 @@ fn two_spellings_of_a_tag_are_one_section(cx: &mut gpui::TestAppContext) {
     let (_, cx) = grouped_window(cx, &[("ssh:a", &["work"]), ("ssh:b", &["Work"])]);
     assert!(cx.debug_bounds("device-tag-section-work").is_some());
     assert!(cx.debug_bounds("device-tag-section-Work").is_none());
+}
+
+#[gpui::test]
+fn herdr_core_only_hosts_are_reachable_for_fleet_and_tags(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = cx.add_window_view(fixture_window);
+    view.update(cx, |view, _| {
+        view.endpoints.push(crate::endpoint::Endpoint::new(
+            "ssh:core-only".into(),
+            "Core Box".into(),
+            ConnectTarget::Ssh {
+                target: "dev@core-box".into(),
+                session: "default".into(),
+            },
+            true,
+        ));
+        let core_host =
+            crate::core_terminals::Host::Remote(crate::browser::Scope::endpoint("ssh:core-only"));
+        // Without herdr-core connected (and Herdr 1 disconnected), it is not reachable.
+        assert!(
+            !view
+                .reachable_daemons(|_| false)
+                .contains_key("ssh:core-only")
+        );
+        // Once herdr-core connects, it reaches Fleet and tags even without Herdr 1.
+        let reached = view.reachable_daemons(|host| *host == core_host);
+        assert!(reached.contains_key("ssh:core-only"));
+    });
 }

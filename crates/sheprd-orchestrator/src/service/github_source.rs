@@ -9,7 +9,7 @@ use super::{
 };
 use crate::Checkpoint;
 use chrono::Utc;
-use sheprd_github::Tokens;
+use sheprd_github::{ServerToken, Tokens};
 use std::{
     sync::{Arc, atomic::Ordering},
     time::Instant,
@@ -34,7 +34,9 @@ impl Worker {
             .repository
             .split_once('/')
             .map_or(key.repository.as_str(), |(owner, _)| owner);
-        let token = tokens.for_owner(owner);
+        let Some(token) = tokens.for_host(&key.host, owner) else {
+            return Ok(SyncState::SignIn);
+        };
         // A listing shown from memory continues from its own checkpoint;
         // else what the last complete sync stored, which a read-only store
         // cannot give.
@@ -99,6 +101,7 @@ impl Worker {
         }
         if let Some(store) = self.store.as_mut() {
             store.replace_items(key, &listing.items, &listing.checkpoint)?;
+            self.wal.mark_dirty();
         }
         self.remembered.remove(key);
         self.uncached.remove(key);
@@ -115,7 +118,7 @@ impl Worker {
     fn read_checks(
         &mut self,
         key: &SourceKey,
-        token: &secrecy::SecretString,
+        token: &ServerToken,
         items: &[crate::Item],
     ) -> Result<()> {
         let open = schedule::open_pulls(items);
@@ -159,9 +162,11 @@ impl Worker {
             .insert(key.clone(), ChecksRead { at: now, open });
         if let Some(store) = self.store.as_mut()
             && store.access() == super::Access::ReadWrite
-            && let Err(error) = store.replace_pr_statuses(&key.repository, &statuses)
         {
-            tracing::warn!(%error, "Cannot keep pull request checks");
+            match store.replace_pr_statuses(&key.repository, &statuses) {
+                Ok(()) => self.wal.mark_dirty(),
+                Err(error) => tracing::warn!(%error, "Cannot keep pull request checks"),
+            }
         }
         let mut all = (*self.snapshot.pr_status).clone();
         all.retain(|(repository, _), _| *repository != key.repository);

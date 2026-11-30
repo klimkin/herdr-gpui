@@ -7,15 +7,19 @@ use crate::{
     web::{State, now_ms},
 };
 use sheprd_chat_protocol::{read_frame, write_frame};
-use sheprd_client::private_endpoint::{Connection, Listener};
+use sheprd_client::private_endpoint::Listener;
 use std::{
     io::{BufReader, BufWriter, Write},
+    net::IpAddr,
     path::Path,
     sync::Arc,
     thread,
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::{runtime::Handle, sync::watch};
+
+pub(super) mod sharing;
+pub(super) mod test_push;
 
 /// How long a client may take to send its request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -27,6 +31,11 @@ pub(crate) fn version() -> &'static str {
     option_env!("HERDR_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
+/// Whether a daemon already serves `state_dir`: its control socket answers.
+pub(super) fn serving(state_dir: &Path) -> bool {
+    control::answers(&control::address(state_dir), PROBE_TIMEOUT)
+}
+
 pub(super) fn serve(
     state_dir: &Path,
     state: Arc<State>,
@@ -35,7 +44,7 @@ pub(super) fn serve(
     let address = control::address(state_dir);
     // A daemon already serving this state answers here; taking its socket
     // would leave it running where Sheprd can no longer reach it.
-    if Connection::connect(&address, PROBE_TIMEOUT).is_ok() {
+    if serving(state_dir) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AddrInUse,
             "another herdr-remote-control serves this state directory",
@@ -43,6 +52,9 @@ pub(super) fn serve(
     }
     control::release(state_dir);
     let listener = Listener::bind(&address)?;
+    // Test pushes are sent on the daemon's runtime; a socket served
+    // without one, as some tests do, refuses them.
+    let runtime = Handle::try_current().ok();
     // Accepts for the life of the process; not joined.
     thread::Builder::new()
         .name("herdr-remote-control".into())
@@ -51,7 +63,7 @@ pub(super) fn serve(
                 let Ok(connection) = listener.accept() else {
                     continue;
                 };
-                let (state, stop) = (state.clone(), stop.clone());
+                let (state, stop, runtime) = (state.clone(), stop.clone(), runtime.clone());
                 let _ = thread::Builder::new()
                     .name("herdr-remote-control-client".into())
                     .spawn(move || {
@@ -62,7 +74,15 @@ pub(super) fn serve(
                         if let Ok(Some(request)) =
                             read_frame::<_, Request>(&mut BufReader::new(reader))
                         {
-                            let response = answer(&state, &stop, request);
+                            let response = match (request, &runtime) {
+                                (Request::TestPush, Some(runtime)) => {
+                                    Response::TestPushed(test_push::answer(&state, runtime))
+                                }
+                                (request, Some(runtime)) if sharing::handles(&request) => {
+                                    sharing::answer(&state, runtime, request)
+                                }
+                                (request, _) => answer(&state, &stop, request),
+                            };
                             let mut writer = BufWriter::new(writer);
                             let _ = write_frame(&mut writer, &response);
                             let _ = writer.flush();
@@ -82,6 +102,39 @@ pub(crate) fn answer(state: &State, stop: &watch::Sender<bool>, request: Request
             // waiting for phones' questions yet.
             state.changes.seen();
             return Response::Status(status(state));
+        }
+        Request::DelegatedLaunch {
+            owner,
+            child,
+            label,
+        } => {
+            if !state.apns.is_off() {
+                state.launches.report(owner, child, label, now);
+            }
+            return Response::Done;
+        }
+        Request::PushStatus => return Response::PushStatus(state.pushes.status(&state.apns)),
+        // `serve` answers these on the daemon's runtime; here there is none.
+        Request::TestPush
+        | Request::ShareList
+        | Request::SharePreview { .. }
+        | Request::ShareCreate { .. }
+        | Request::ShareRevoke { .. }
+        | Request::ShareStopAll => {
+            return Response::Error {
+                code: ErrorCode::Unsupported,
+                message: "this request needs the daemon's runtime".into(),
+            };
+        }
+        Request::Phone(ask) => return Response::Phone(crate::native::drive::answer(state, ask)),
+        Request::VoiceAsks => {
+            return Response::VoiceAsks {
+                asks: state.changes.take_voice(),
+            };
+        }
+        Request::VoiceAnswer { id, answer } => {
+            state.changes.answer_voice(id, answer);
+            return Response::Done;
         }
         Request::ChangeAsks => {
             let (asks, layout) = state.changes.take(control::ASK_WAIT);
@@ -138,17 +191,38 @@ pub(crate) fn answer(state: &State, stop: &watch::Sender<bool>, request: Request
             code,
             hosts,
             share_github,
+            fleet,
         } => {
-            let answered = state
-                .auth()
-                .answer_with_hosts(&id, allow, &code, &hosts, share_github, now)
-                .map(Response::Pairing);
+            let answered = crate::fleet::bluetooth::answer(state, &id, allow, fleet, now, || {
+                state
+                    .auth()
+                    .answer_with_hosts(&id, allow, &code, &hosts, share_github, now)
+            })
+            .map(Response::Pairing);
             // An approved phone that sent relay keys reaches this computer
             // through them at once.
             if let (Ok(_), Some(relay)) = (&answered, &state.relay) {
                 relay.devices_changed();
             }
             answered
+        }
+        Request::PairLink { id } => {
+            let linked = {
+                // Read before the auth lock: the two never nest.
+                let hint = state
+                    .fleet
+                    .as_deref()
+                    .and_then(crate::fleet::bluetooth::hint);
+                let mut auth = state.auth();
+                crate::relay::refresh_offer(state.relay.as_deref(), &mut auth);
+                auth.pair_link(&id, &state.computer, &state.fingerprint, hint, now)
+                    .map(|(link, expires_in_ms)| Response::PairLink {
+                        link,
+                        expires_in_ms,
+                    })
+            };
+            crate::relay::open_pairing(state);
+            linked
         }
         Request::CancelPairing { id } => state.auth().cancel(&id).map(|()| Response::Done),
         // Sheprd relays these from a phone over Bluetooth; the code the
@@ -160,8 +234,14 @@ pub(crate) fn answer(state: &State, stop: &watch::Sender<bool>, request: Request
         Request::NearbyReveal { session, nonce } => {
             let origins = state.origins();
             let revealed = {
+                // Read before the auth lock: the two never nest.
+                let hint = state
+                    .fleet
+                    .as_deref()
+                    .and_then(crate::fleet::bluetooth::hint);
                 let mut auth = state.auth();
                 crate::relay::refresh_offer(state.relay.as_deref(), &mut auth);
+                auth.pairings().offer_hint(hint);
                 auth.nearby_reveal(&session, &nonce, &state.fingerprint, &origins, now)
                     .map(Response::NearbyRevealed)
             };
@@ -222,12 +302,12 @@ pub(crate) fn answer(state: &State, stop: &watch::Sender<bool>, request: Request
         }),
         Request::HostRevoked(revoke) => state.auth().host_revoked(&revoke).map(|()| Response::Done),
         Request::Enroll(enroll) => state.auth().enroll(&enroll, now).map(|device| {
-            Response::Enrolled(control::hosts::Enrolled {
-                device,
-                computer: state.computer.clone(),
-                fingerprint: state.fingerprint.clone(),
-                origins: state.origins(),
-            })
+            let interfaces = super::addresses::system_interfaces();
+            let pairs: Vec<(&str, IpAddr)> = interfaces
+                .iter()
+                .map(|(name, ip)| (name.as_str(), *ip))
+                .collect();
+            Response::Enrolled(enrolled(state, device, &pairs))
         }),
         Request::HostRelays => Ok(Response::HostRelays {
             jobs: state.auth().take_host_relays(now),
@@ -241,16 +321,28 @@ pub(crate) fn answer(state: &State, stop: &watch::Sender<bool>, request: Request
             .host_relayed(&device, &relay, *outcome, now)
             .map(|()| Response::Done),
         Request::RelayEnroll(request) => return relay_enroll(state, &request, now),
-        Request::Revoke { device } => match state.auth().revoke(&device) {
-            Ok(true) => Ok(Response::Done),
-            Ok(false) => {
-                return Response::Error {
-                    code: ErrorCode::UnknownDevice,
-                    message: "no such device".into(),
-                };
+        Request::Fleet(ask) => return fleet(state, *ask, now),
+        Request::Revoke { device } => {
+            // Bound first, so the auth lock is released before the joins
+            // are locked: auth, released, then joins, never nested.
+            let revoked = state.auth().revoke(&device);
+            match revoked {
+                Ok(true) => {
+                    // A join it asked for ends with it.
+                    if let Some(fleet) = &state.fleet {
+                        fleet.joins().forget_device(&device);
+                    }
+                    Ok(Response::Done)
+                }
+                Ok(false) => {
+                    return Response::Error {
+                        code: ErrorCode::UnknownDevice,
+                        message: "no such device".into(),
+                    };
+                }
+                Err(error) => Err(error),
             }
-            Err(error) => Err(error),
-        },
+        }
         Request::Tags { offer } => {
             let Some(offer) = offer else {
                 return Response::Tags(state.tags.current());
@@ -288,6 +380,35 @@ pub(crate) fn answer(state: &State, stop: &watch::Sender<bool>, request: Request
             relay.reload_tokens();
             return Response::Done;
         }
+        Request::Read { change } => {
+            return match change {
+                None => Response::Read(control::read::Unread {
+                    panes: state.seen().unread,
+                }),
+                Some(change) if change.valid() => Response::Read(state.mark_read(&change)),
+                Some(_) => Response::Error {
+                    code: ErrorCode::Other,
+                    message: "a read change names one to 1024 pane ids".into(),
+                },
+            };
+        }
+        Request::Labels {
+            target,
+            worktree,
+            edit,
+        } => return state.labels.answer(&state.hub, target, worktree, edit),
+        Request::Favorites { change } => {
+            let Some(change) = change else {
+                return Response::Favorites(state.favorites.current());
+            };
+            return match state.favorites.change(change) {
+                Ok(favorites) => Response::Favorites(favorites),
+                Err(error) => Response::Error {
+                    code: ErrorCode::Unsaved,
+                    message: error.to_string(),
+                },
+            };
+        }
         Request::Shortcuts { offer } => {
             let Some(offer) = offer else {
                 return Response::Shortcuts(state.shortcuts.current());
@@ -322,6 +443,24 @@ pub(crate) fn answer(state: &State, stop: &watch::Sender<bool>, request: Request
         }
         Request::Shutdown => {
             stop.send_replace(true);
+            return Response::Done;
+        }
+        Request::BrowserTabs { snapshot } => {
+            if !snapshot.valid() {
+                return Response::Error {
+                    code: ErrorCode::Unsupported,
+                    message: "Invalid browser tabs".into(),
+                };
+            }
+            if snapshot.boot_id != state.hub.layout().boot {
+                return Response::Error {
+                    code: ErrorCode::Other,
+                    message: "The daemon layout changed".into(),
+                };
+            }
+            if state.browser_tabs.borrow().as_ref() != &snapshot {
+                state.browser_tabs.send_replace(Arc::new(snapshot));
+            }
             return Response::Done;
         }
         Request::PullRequests { snapshot } => {
@@ -367,6 +506,34 @@ pub(crate) fn answer(state: &State, stop: &watch::Sender<bool>, request: Request
 /// Keeps a phone's relay keys carried here from another computer, and
 /// answers with this computer's relays, signed with its CA's key so the
 /// phone knows the answer is this computer's.
+/// Answers what Sheprd asks about the fleet; a failure is the fleet's
+/// own error text, which names the rule and nothing it carried.
+fn fleet(state: &State, ask: control::fleet::sync::Ask, now: u64) -> Response {
+    let Some(fleet) = &state.fleet else {
+        // A fleet that did not load is what a scrub clears.
+        if matches!(ask, control::fleet::sync::Ask::Scrub { .. }) {
+            return match crate::fleet::scrub::unloaded(state) {
+                Ok(()) => Response::Fleet(Box::new(control::fleet::sync::Answer::Done)),
+                Err(error) => Response::Error {
+                    code: ErrorCode::Other,
+                    message: error.to_string(),
+                },
+            };
+        }
+        return Response::Error {
+            code: ErrorCode::Unsupported,
+            message: "this computer could not load its fleet key".into(), // i18n: data
+        };
+    };
+    match crate::fleet::ask::answer(state, fleet, ask, now) {
+        Ok(answer) => Response::Fleet(Box::new(answer)),
+        Err(error) => Response::Error {
+            code: ErrorCode::Other,
+            message: error.to_string(),
+        },
+    }
+}
+
 fn relay_enroll(state: &State, request: &control::host_relay::Request, now: u64) -> Response {
     use control::host_relay::{Info, Outcome, Proof};
     let failed = |reason: &str| {
@@ -461,6 +628,26 @@ fn sealed_addresses(state: &State, device: &DeviceId) -> Option<String> {
     Some(crate::auth::encode(&sealed))
 }
 
+/// Builds an `Enrolled` answer from `state`, ranked with `interfaces` as for a
+/// QR (Tailscale, the LAN, then bridges and loopback) and trimmed to
+/// `MAX_ORIGINS` (`Enrolled::valid`), so a host with many Docker bridges drops
+/// the origins a phone is least likely to reach.
+pub(super) fn enrolled(
+    state: &State,
+    device: DeviceId,
+    interfaces: &[(&str, IpAddr)],
+) -> control::hosts::Enrolled {
+    let mut origins = state.origins();
+    super::addresses::with_interfaces(&mut origins, interfaces);
+    origins.truncate(control::hosts::MAX_ORIGINS);
+    control::hosts::Enrolled {
+        device,
+        computer: state.computer.clone(),
+        fingerprint: state.fingerprint.clone(),
+        origins,
+    }
+}
+
 fn status(state: &State) -> Status {
     let layout = state.hub.layout();
     let mut addresses = state.origins();
@@ -478,6 +665,7 @@ fn status(state: &State) -> Status {
         devices: state.auth().devices().len(),
         connected: state.connected().len(),
         github_asks: state.lending.asks.queued(),
+        voice_asks: state.changes.voice_count(),
         relays: state
             .relay
             .as_ref()

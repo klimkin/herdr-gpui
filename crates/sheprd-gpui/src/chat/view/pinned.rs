@@ -51,7 +51,7 @@ impl SheprdWindow {
         let entries = &chat.session.transcript().entries;
         let index = pinned(entries, chat.glide.top(), !chat.glide.stopped())?;
         let entry = entries.get(index)?;
-        let EntryKind::User { text, files } = &entry.kind else {
+        let EntryKind::User { text, files, .. } = &entry.kind else {
             return None;
         };
         let theme = &self.theme;
@@ -68,6 +68,7 @@ impl SheprdWindow {
             Row {
                 entry,
                 previous: None,
+                previous_guest: None,
                 next: Some(Side::Agent),
                 agent: chat.session.agent(),
                 live: false,
@@ -107,7 +108,7 @@ impl SheprdWindow {
         )
     }
 
-    pub(super) fn go_to_chat_prompt(
+    pub(in crate::chat) fn go_to_chat_prompt(
         &mut self,
         pane_id: &str,
         index: usize,

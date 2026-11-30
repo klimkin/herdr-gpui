@@ -24,41 +24,82 @@ final class ChatStore {
     private(set) var diverged = false
     /// Prompts this phone sent that the transcript does not show yet.
     private(set) var outgoing: [Outgoing] = []
+    /// Why the computer would not show the chat, while nothing came.
+    var problem: String?
+    /// Question carried in a tapped push notification, shown at once until
+    /// the computer sends a fresh transcript or refuses the chat.
+    private var pushed = PushedQuestion()
+    var pushedQuestion: Permission? { pushed.pending }
+    /// Bumped each time a push wants to show or re-open a question.
+    var pushedQuestionGeneration: Int { pushed.generation }
+    /// Which question `pushedQuestionGeneration` asks to un-dismiss.
+    var reopenedQuestion: PermissionId? { pushed.reopened }
     /// The message effects of this chat: a transcript from the cache or a
     /// snapshot only notes them, and live changes play the new ones.
     let effects = ChatEffectsModel()
+    /// Caches flattened `LazyVStack` rows and parsed agent replies across
+    /// scroll and filter updates.
+    @ObservationIgnored let rowCache = ChatRowCache()
 
     init(key: PaneKey, cached: Cache.CachedChat?) {
         self.key = key
         transcript = cached?.transcript
         cursor = cached?.cursor
-        if let transcript { effects.history(transcript) }
+        pushed = PushedQuestion(cursor: cached?.cursor)
+        if let transcript { effects.history(transcript, epoch: cursor?.epoch, mark: cached?.effects) }
     }
 
-    #if DEBUG
-    /// A chat no computer sends, current as it is (`-sampleChat YES`).
+    /// A chat no computer sends, current as it is: the demo's chats and
+    /// the simulator loop's `-sampleChat YES`.
     init(key: PaneKey, sample: Transcript) {
         self.key = key
         transcript = sample
         connected = true
         stale = false
+        effects.onScreen = true
         effects.history(sample)
     }
-    #endif
+
+    /// A screen shows the chat, or stopped showing it. Shown, the effects
+    /// of a reply that came while it was not play now.
+    func shown(_ onScreen: Bool) {
+        effects.onScreen = onScreen
+        if let transcript { effects.catchUp(transcript) }
+    }
+
+    /// Marks the transcript stale after its link drops or the app backgrounds.
+    func markStale() {
+        stale = true
+    }
+
+    /// Shows `permission` from a tapped notification until fresh live data arrives,
+    /// without resurrecting a question already answered on a live chat.
+    @discardableResult
+    func seedQuestion(_ permission: Permission, live: Bool) -> PushedQuestion.SeedOutcome {
+        pushed.seed(permission, live: live, transcript: transcript)
+    }
+
+    func clearPushedQuestion() {
+        pushed.clear()
+    }
 
     func apply(_ event: LiveEvent) {
         switch event {
         case let .chatSnapshot(snapshot):
+            let previous = transcript
             transcript = snapshot.transcript
-            effects.history(snapshot.transcript)
+            effects.history(snapshot.transcript, epoch: snapshot.cursor?.epoch, mark: effects.ledger.mark)
+            effects.catchUp(snapshot.transcript)
             cursor = snapshot.cursor
             connected = snapshot.connected
             stale = false
             diverged = false
+            pushed.applySnapshot(previous: previous, snapshot: snapshot.transcript, cursor: snapshot.cursor)
         case let .chatResumed(_, cursor, connected):
             self.cursor = cursor
             self.connected = connected
             stale = false
+            pushed.applyResumed(cursor: cursor)
         case let .chatChanges(_, changes):
             // After a change that did not fit, wait for the snapshot.
             guard !diverged, var current = transcript else { return }
@@ -72,6 +113,7 @@ final class ChatStore {
                 cursor = item.cursor
             }
             transcript = current
+            pushed.applyChanges(changes)
             effects.live(current, changed: changes.compactMap(\.change.entry))
         case let .chatConnection(_, connected):
             self.connected = connected

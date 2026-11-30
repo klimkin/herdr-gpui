@@ -139,6 +139,7 @@ pub(super) fn opened(keeper: &super::Keeper, session: &str) -> anyhow::Result<()
                 .context("chat program path is not UTF-8")?
                 .to_owned(),
             session: session.to_owned(),
+            thread: keeper.thread.map(|thread| thread.to_string()),
         },
     )?;
     Ok(())
@@ -221,13 +222,17 @@ pub(crate) fn run(endpoint: EndpointId) -> anyhow::Result<()> {
                 args: Vec::new(),
             },
             attach: true,
-            // Restoring continues a session, which no other agent could.
-            choose: false,
+            brief_file: None,
+            brief_from: None,
+            choose: true,
             cwd: Some(record.cwd),
             headless: false,
             load: Some(record.session),
+            // A restore record keeps no MCP servers of the starter's.
+            mcp_servers: Vec::new(),
             name: None,
             require_load: true,
+            thread: record.thread,
         },
     )
 }

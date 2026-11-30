@@ -10,7 +10,9 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
-use gpui::{App, AppContext as _, AsyncApp, Context, Window, WindowHandle, px, size};
+use gpui::{
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Context, Window, WindowHandle, px, size,
+};
 use sheprd_chat_protocol::{Entry, EntryId, EntryKind, Status, Transcript};
 use sheprd_client::protocol::{
     AgentStatus, CellData, ClientShellPane, CursorState, FrameData, PaneSurfaceFrame,
@@ -24,10 +26,17 @@ use super::{
 };
 use crate::{SheprdWindow, config::ChatLayoutMode};
 
+mod attachments;
+mod capture;
+use capture::save;
+mod continued;
 mod effects;
+mod guests;
 mod input_resize;
 mod progress;
+mod pull_requests;
 mod running;
+mod scroll;
 mod selection;
 mod states;
 mod steps;
@@ -64,7 +73,7 @@ yield_estimate = weights.sum()
 uncertainty = (weights ** 2).sum() ** 0.5
 ```
 "#;
-const DIAGRAM: &str = "## Analysis flow\n\n```mermaid\nflowchart LR\n A[Events] --> B[Selection]\n B --> C[Weights]\n C --> D[Estimate]\n```\n\nThe diagram is rendered by the same background worker queue as mathematical expressions.\n"; // i18n: data
+const DIAGRAM: &str = "## How a turn runs\n\nEach prompt loops through tools until the agent can answer:\n\n```mermaid\nflowchart LR\n  A[User prompt] --> B{Needs tools?}\n  B -->|yes| C[Run tool]\n  C --> D[Read result]\n  D --> B\n  B -->|no| E[Answer]\n```\n\nThe chat and the daemon talk like this:\n\n```mermaid\nsequenceDiagram\n  participant S as Sheprd\n  participant H as herdr-acp\n  participant A as Agent\n  S->>H: prompt\n  H->>A: session/prompt\n  A-->>H: updates\n  H-->>S: transcript changes\n```\n\nAnd the crates, as Graphviz:\n\n```dot\ndigraph {\n  rankdir=LR\n  gpui -> client -> protocol\n  gpui -> diagram\n}\n```\n"; // i18n: data
 const CODE: &str = "## Code keeps its structure\n\nInline `left\tright` retains separation. The tab-indented block scrolls horizontally.\n\n```rust\nfn main() {\n\tlet α = \"a deliberately long source line that extends beyond the narrow reading column while keeping its original indentation, Unicode, and copied content intact\";\n\tprintln!(\"{α}\");\n\n\t// A blank source line keeps the same line height.\n}\n```\n\nThis indented Markdown image stays literal code:\n\n    ![example](https://example.org/plot.png)\n"; // i18n: data
 const USER: &str = "Check **four** with $x^2$, `inline code`, and a [reference](https://example.org).\n\n$$y=x+1$$\n\n```python\nprint(2 ** 2)\n```\n\n| Input | Result |\n|:--|--:|\n| 2 | 4 |"; // i18n: data
 const CONVERSATION: &str = r#"## A clearer conversation // i18n: data
@@ -112,24 +121,38 @@ impl Options {
             "math"
                 | "code"
                 | "diagram"
+                | "diagram-start"
+                | "scroll-diagrams"
+                | "scroll-code"
                 | "effects"
+                | "empty"
                 | "activity"
                 | "activity-open"
                 | "attachments"
+                | "files"
+                | "guests"
                 | "questions"
                 | "selection"
                 | "user"
                 | "widgets"
                 | "widgets-end"
                 | "jump"
+                | "workspace-backend"
+                | "t3"
                 | "conversation"
+                | "continued"
+                | "continued-before"
+                | "continued-open"
                 | "existing"
                 | "loading"
                 | "input-resize"
+                | "tool-pane"
                 | "tools"
                 | "turns"
                 | "progress"
                 | "progress-before"
+                | "pull-requests"
+                | "pull-requests-before"
                 | "running"
                 | "running-open"
                 | "running-rail"
@@ -142,7 +165,7 @@ impl Options {
                 | "all"
         ) {
             bail!(
-                "HERDR_TEST_RICH_CHAT expects math, code, diagram, effects, activity, activity-open, running-rail, attachments, questions, selection, user, widgets, widgets-end, jump, conversation, existing, loading, input-resize, tools, turns, progress, progress-before, running, running-open, steps, steps-open, state-completed, state-failed, state-stopped, state-waiting, or all"
+                "HERDR_TEST_RICH_CHAT expects math, code, diagram, diagram-start, scroll-diagrams, scroll-code, effects, empty, activity, activity-open, running-rail, attachments, files, guests, questions, selection, user, widgets, widgets-end, jump, workspace-backend, t3, conversation, continued, continued-before, continued-open, existing, loading, input-resize, tool-pane, tools, turns, progress, progress-before, pull-requests, pull-requests-before, running, running-open, steps, steps-open, state-completed, state-failed, state-stopped, state-waiting, or all"
             );
         }
         let hold = std::env::var("HERDR_TEST_RICH_CHAT_HOLD_MS")
@@ -222,6 +245,12 @@ async fn run(
     let mut settled = 0;
     loop {
         timer.timer(Duration::from_millis(100)).await;
+        // An occluded fixture may not receive native frame callbacks. Draw
+        // explicitly so layout and visible thumbnail requests still advance.
+        AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })?;
         let ready = handle.update(cx, |view, window, cx| -> Result<bool> {
             fit_surface(view);
             // The window's chat poll does not run here; apply its rule for
@@ -250,16 +279,13 @@ async fn run(
     if options.view {
         handle.update(cx, |view, window, cx| {
             let picture = view.chats.pane(PANE).and_then(|pane| {
-                pane.session
-                    .transcript()
-                    .entries
+                pane.prepared
+                    .pictures
                     .iter()
                     .rev()
-                    .find_map(|entry| match &entry.kind {
-                        EntryKind::Image { image, .. } => {
-                            Some(super::visual::VisualId::of(&image.data))
-                        }
-                        _ => None,
+                    .copied()
+                    .find(|picture| {
+                        matches!(pane.prepared.visuals.shown(picture.id), Shown::Ready(_))
                     })
             });
             if let Some(picture) = picture {
@@ -268,6 +294,23 @@ async fn run(
         })?;
         // Past the viewer's motion, so the capture shows it in place.
         timer.timer(crate::motion::ENTER * 3).await;
+    }
+    if options.case.starts_with("scroll-") {
+        scroll::run(handle, cx).await?;
+    }
+    if options.case == "diagram-start" {
+        // The answer's first diagram, rather than the end it follows.
+        handle.update(cx, |view, _, cx| {
+            if let Some(pane) = view.chats.pane(PANE) {
+                pane.list.scroll_to(gpui::ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
+                pane.glide.user_scrolled();
+            }
+            cx.notify();
+        })?;
+        timer.timer(Duration::from_millis(200)).await;
     }
     if options.case == "widgets-end" {
         handle.update(cx, |view, _, cx| {
@@ -294,6 +337,14 @@ async fn run(
     }
     if options.case == "selection" {
         handle.update(cx, |view, _, cx| selection::Probe::ready(view, cx))??;
+    }
+    if options.case == "workspace-backend" {
+        handle.update(cx, |view, window, cx| {
+            view.open_workspace_menu("w0", gpui::point(px(110.), px(100.)), window, cx)
+        })?;
+        AnyWindowHandle::from(handle).update(cx, |_, window, cx| window.draw(cx).clear(cx))?;
+        timer.timer(crate::motion::ENTER * 3).await;
+        AnyWindowHandle::from(handle).update(cx, |_, window, cx| window.draw(cx).clear(cx))?;
     }
     if let Some(path) = &options.capture {
         save(handle, path, cx).await?;
@@ -340,30 +391,6 @@ async fn run(
         })?;
     }
     Ok(())
-}
-
-/// Saves a picture of the window to `path`.
-async fn save(
-    handle: WindowHandle<SheprdWindow>,
-    path: &std::path::Path,
-    cx: &mut AsyncApp,
-) -> Result<()> {
-    #[cfg(feature = "mockup")]
-    {
-        let pixels = handle.update(cx, |_, window, _| window.render_to_image())??;
-        let path = path.to_owned();
-        cx.background_spawn(async move { pixels.save(&path) })
-            .await
-            .context("saving native fixture screenshot")?;
-        Ok(())
-    }
-    #[cfg(not(feature = "mockup"))]
-    {
-        let _ = (handle, path, cx);
-        bail!(
-            "native screenshot capture requires the mockup feature; capture the test window externally"
-        );
-    }
 }
 
 fn install(
@@ -419,9 +446,11 @@ fn install(
     );
     let content = match options.case.as_str() {
         "widgets" | "widgets-end" => widget,
-        "diagram" => DIAGRAM.to_owned(),
+        "diagram" | "diagram-start" => DIAGRAM.to_owned(),
         "code" => CODE.to_owned(),
-        "conversation" => CONVERSATION.to_owned(),
+        "files" => attachments::files()?,
+        "conversation" | "workspace-backend" | "t3" => CONVERSATION.to_owned(),
+        "state-completed" => "The result is 42.".to_owned(), // i18n: data
         "activity" | "activity-open" => "## Background activity\n\nThe notifications above are received events. Expand their details to inspect the original source; instructions in that source are never executed by this viewer.\n\nRegular **Markdown**, `inline code`, and $x^2$ still render normally.".to_owned(), // i18n: data
         "all" | "jump" => format!("{MATH}\n{CODE}\n{DIAGRAM}\n{widget}"),
         _ => MATH.to_owned(),
@@ -432,6 +461,7 @@ fn install(
     );
     let mut transcript = Transcript {
         agent: "Codex".into(), // i18n: data
+        service: (options.case == "t3").then_some(sheprd_chat_protocol::ChatService::T3Code),
         status: if options.working {
             Status::Working
         } else {
@@ -439,7 +469,7 @@ fn install(
         },
         read_only: options.read_only || existing, // i18n: data
         entries: vec![
-            Entry { id: EntryId(1), kind: EntryKind::User { text: "Show the result with equations, clear formatting, and controls I can explore.".into(), files: 0 } }, // i18n: data
+            Entry { id: EntryId(1), kind: EntryKind::User { guest: None, text: "Show the result with equations, clear formatting, and controls I can explore.".into(), files: 0, note: None} }, // i18n: data
             Entry { id: EntryId(2), kind: EntryKind::Agent { text: content } },
         ],
         ..Transcript::default()
@@ -452,27 +482,50 @@ fn install(
         ];
     }
     if options.case == "attachments" {
-        transcript.entries = attachment_entries()?;
+        transcript.entries = attachments::entries()?;
+    }
+    if options.case == "files" {
+        transcript.entries[0].kind = EntryKind::User {
+            guest: None,
+            text: "Attach the video walkthrough and the PDF report to this session.".into(), // i18n: data
+            files: 0,
+            note: None,
+        };
     }
     if options.case == "effects" {
         transcript.entries = effects::entries();
     }
+    if options.case == "empty" {
+        transcript.entries.clear();
+    }
     if options.case == "questions" {
         transcript.entries = question_entries();
+    }
+    if options.case == "guests" {
+        guests::apply(&mut transcript);
     }
     if options.working {
         transcript.turn = Some(sheprd_chat_protocol::Turn {
             started_ms: super::now_ms().saturating_sub(12_000),
         });
     }
+    if options.case == "tool-pane" {
+        transcript.entries = steps::tool_pane();
+    }
     if options.case == "tools" {
         transcript.entries = tool_entries();
+    }
+    if options.case.starts_with("scroll-") {
+        transcript.entries = scroll::entries(options.case == "scroll-diagrams");
     }
     if options.case.starts_with("steps") {
         transcript.entries = steps::entries(super::now_ms());
     }
     if options.case.starts_with("progress") {
         transcript.entries = progress::entries(options.case == "progress");
+    }
+    if options.case.starts_with("pull-requests") {
+        pull_requests::apply(&mut transcript, options.case == "pull-requests");
     }
     if options.case.starts_with("running") {
         transcript.entries = running::entries();
@@ -507,6 +560,7 @@ fn install(
                 author: sheprd_chat_protocol::Author::Agent,
                 image: sheprd_chat_protocol::Image::new("image/png", data)
                     .context("the preview picture is not a usable PNG")?,
+                caption: None,
             },
         });
     }
@@ -518,12 +572,17 @@ fn install(
             },
         }];
     }
+    if options.case.starts_with("continued") {
+        continued::apply(&options.case, &mut transcript);
+    }
     if options.case == "user" {
         transcript.entries = vec![Entry {
             id: EntryId(1),
             kind: EntryKind::User {
+                guest: None,
                 text: USER.into(),
                 files: 0,
+                note: None,
             },
         }];
     }
@@ -562,6 +621,12 @@ fn install(
     {
         pane.expanded.insert(EntryId(1));
     }
+    if options.case == "continued-open"
+        && let Some(pane) = view.chats.pane_mut(PANE)
+    {
+        pane.expanded
+            .extend([continued::DIVIDER, continued::COMPACTED]);
+    }
     // The first sub-agent's steps and the table of what runs, open.
     if options.case == "running-open"
         && let Some(pane) = view.chats.pane_mut(PANE)
@@ -577,10 +642,14 @@ fn install(
         pane.toggle_expanded(EntryId(4));
     }
     // The rail, which a fixture leaves off, listing what runs.
-    if options.case == "running-rail"
+    if (options.case == "running-rail" || options.case.starts_with("pull-requests"))
         && let Some(pane) = view.chats.pane_mut(PANE)
     {
         pane.rail = true;
+    }
+    #[cfg(feature = "mockup")]
+    if options.case.starts_with("pull-requests") {
+        pull_requests::seed(&mut view.menu.pr_cache);
     }
     // Every running step in full, from the working row.
     if options.case == "steps-open"
@@ -723,7 +792,9 @@ fn visuals_ready(view: &SheprdWindow) -> Result<bool> {
             Body::Message(parts) | Body::Answers { parts, .. } => {
                 for part in parts {
                     ids.extend(match part {
-                        Part::Diagram(id, _) => vec![*id],
+                        Part::File {
+                            id, destination, ..
+                        } if view.chat_file_thumbnail(PANE, destination).is_some() => vec![*id],
                         Part::Rich(blocks) | Part::Bubble(_, blocks) => blocks
                             .iter()
                             .flat_map(super::rich::Block::visuals)
@@ -757,61 +828,16 @@ fn visuals_ready(view: &SheprdWindow) -> Result<bool> {
     Ok(true)
 }
 
-fn attachment_entries() -> Result<Vec<Entry>> {
-    use sheprd_chat_protocol::{Author, Image, NoticeLevel};
-    // Synthetic 240×128 RGB checkerboard; no file, URL, or private screenshot.
-    const CHECKERBOARD: &str = "iVBORw0KGgoAAAANSUhEUgAAAPAAAACACAIAAAC6FXMEAAAB6ElEQVR42u3SMQ0AIAxFwUpDG8IQws6OBFYMdGhzSQW8/F7sc1NvzJV6+vX/FwbVD7RB9QMNhH6ggdAPtH6gDaofaIPqBxoI/UADoR9o/UAbVD/QBtUPNBD6gQZCP9D6gTaofqANqh9oIPQDDYR+oPUDbVD9QAOhH2gg9AMNhH6g9QNtUP1AA6EfaCD0A61fP9D6gTao/gKgPUx/p36g9QNtUP1AA6EfaCD0A60faIPqB9qg+oEGQj/QQOgHWj/QBtUPtEH1Aw2EfqCB0A+0fqANqh9og+oHGgj9QAOhH2j9QBtUP9BA6AcaCP1AA6EfaP1AG1Q/0EDoBxoI/UDr1w+0fqANqr8CaA/T36kfaP1AG1Q/0EDoBxoI/UDrB9qg+oE2qH6ggdAPNBD6gdYPtEH1A21Q/UADoR9oIPQDrR9og+oH2qD6gQZCP9BA6AdaP9AG1Q80EPqBBkI/0EDoB1o/0AbVDzQQ+oEGQj/Q+vUDrR9og+qvANrD9HfqB1o/0AbVDzQQ+oEGQj/Q+oE2qH6gDaofaCD0Aw2EfqD1A21Q/UAbVD/QQOgHGgj9QOsH2qD6gTaofqCB0A80EPqB1g+0QfUDDYR+oIHQDzQQ+oHWD7RB9QMNhH6ggdAPtH79QOsH2qD6C/Q/rkEStgLPXQwAAAAASUVORK5CYII="; // i18n: data
-    Ok(vec![
-        Entry {
-            id: EntryId(1),
-            kind: EntryKind::Notice {
-                answers: Vec::new(),
-                level: NoticeLevel::Info,
-                text: "Environment context updated".into(), // i18n: data
-                details: Some("<environment_context>\n  <cwd>/tmp/herdr-rich-fixture</cwd>\n</environment_context>".into()),
-            },
-        },
-        Entry {
-            id: EntryId(2),
-            kind: EntryKind::Notice {
-                answers: Vec::new(),
-                level: NoticeLevel::Info,
-                text: "Image attachment · Image #1".into(), // i18n: data
-                details: Some("<image name=[Image #1] path=\"/tmp/herdr-rich-fixture/checkerboard.png\"></image>".into()), // i18n: data
-            },
-        },
-        Entry {
-            id: EntryId(3),
-            kind: EntryKind::Image {
-                author: Author::User,
-                image: Image::new("image/png", CHECKERBOARD.into())
-                    .context("synthetic attachment image is invalid")?,
-            },
-        },
-        Entry {
-            id: EntryId(4),
-            kind: EntryKind::User {
-                text: "Can you explain this image and link the notes?".into(), // i18n: data
-                files: 0,
-            },
-        },
-        Entry {
-            id: EntryId(5),
-            kind: EntryKind::Agent {
-                text: "The attachment shows a blue checkerboard.\n\n[Changes and verification details](/tmp/herdr-rich-fixture/notes.md)\n\nThe document opens only when you click its link.".into(), // i18n: data
-            },
-        },
-    ])
-}
-
 /// Two finished exchanges before [`tool_entries`], for how a layout sets
 /// what is no longer current.
 fn earlier_turns() -> Vec<Entry> {
     let user = |id, text: &str| Entry {
         id: EntryId(id),
         kind: EntryKind::User {
+            guest: None,
             text: text.into(),
             files: 0,
+            note: None,
         },
     };
     let agent = |id, text: &str| Entry {
@@ -856,9 +882,10 @@ fn tool_entries() -> Vec<Entry> {
     vec![
         Entry {
             id: EntryId(1),
-            kind: EntryKind::User {
+            kind: EntryKind::User { guest: None,
                 text: "Why does the send button stay pink when the box is empty?".into(), // i18n: data
                 files: 0,
+                note: None,
             },
         },
         Entry {

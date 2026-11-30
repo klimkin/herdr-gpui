@@ -90,7 +90,10 @@ impl CoreTerminals {
                 return Some(Change::Renamed(target, name));
             }
             // Not a tab's: the window answers it before asking here.
-            Op::RenameWorkspace { .. } | Op::CloseWorkspace { .. } | Op::RemoveWorktree { .. } => {
+            Op::RenameWorkspace { .. }
+            | Op::CloseWorkspace { .. }
+            | Op::RemoveWorktree { .. }
+            | Op::HerdrWorkspaceClosing { .. } => {
                 return Some(Change::Answered(Answer::Failed(Failure::Refused)));
             }
             Op::Zoom => {
@@ -173,8 +176,8 @@ impl SheprdWindow {
                     .phone_close_workspace(workspace, window, cx)
                     .then_some(Some(Answer::Done));
             }
-            Op::RemoveWorktree { workspace } => {
-                return self.phone_remove_worktree(ask.id, workspace, window, cx);
+            Op::RemoveWorktree { workspace, discard } => {
+                return self.phone_remove_worktree(ask.id, workspace, *discard, window, cx);
             }
             _ => {}
         }

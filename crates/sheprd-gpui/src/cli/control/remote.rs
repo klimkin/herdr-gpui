@@ -10,10 +10,19 @@ pub enum RemoteCommand {
         address: Option<String>,
     },
     Devices,
+    /// How iPhone pushes leave the daemon: off, or through the push relay,
+    /// and whether the last of each kind worked. Read-only.
+    PushStatus,
+    /// Send each paired iPhone one test alert through the push relay.
+    TestPush,
     /// Open the confirmation for revoking a device, by ID or name.
     Revoke {
         device: String,
     },
+    /// Open Add Device > Nearby Sheprd with another computer's pairing
+    /// link, read from standard input when the command runs; the user
+    /// clicks Pair there.
+    AddLink,
     /// Restart the daemon from the binary beside the app.
     Restart,
     /// Keep this computer's listen token for a relay, read from standard
@@ -22,6 +31,12 @@ pub enum RemoteCommand {
     RelayToken {
         relay: sheprd_relay::Endpoint,
         clear: bool,
+    },
+    /// List active read-only session shares on this host (no secrets).
+    Shares,
+    /// Open the Share this session dialog for a chat pane; the user confirms there.
+    Share {
+        pane: Option<String>,
     },
 }
 
@@ -34,7 +49,17 @@ pub(super) fn remote(args: &mut Args) -> Result<RemoteCommand, CliError> {
         Some("pair") => RemoteCommand::Pair {
             address: args.text_option("--address")?,
         },
+        // A word is most likely the link itself: refused without echoing
+        // it, as the leftover check would.
+        Some("add-link") if args.positional().is_some() => {
+            return Err(CliError::InvalidValue(
+                "argument: pipe the pairing link on standard input instead",
+            ));
+        }
+        Some("add-link") => RemoteCommand::AddLink,
         Some("devices" | "list") => RemoteCommand::Devices,
+        Some("push-status") => RemoteCommand::PushStatus,
+        Some("test-push") => RemoteCommand::TestPush,
         Some("restart") => RemoteCommand::Restart,
         // A name may be typed unquoted, as `remote revoke Fabien's iPhone`.
         Some("revoke") => RemoteCommand::Revoke {
@@ -44,6 +69,10 @@ pub(super) fn remote(args: &mut Args) -> Result<RemoteCommand, CliError> {
             })?,
         },
         Some("relays") => relays(args)?,
+        Some("shares") => RemoteCommand::Shares,
+        Some("share") => RemoteCommand::Share {
+            pane: args.text_option("--pane")?,
+        },
         _ => return Err(unknown("remote", verb)),
     })
 }

@@ -179,6 +179,7 @@ fn json(command: &Command) -> bool {
         | Command::Check { json, .. }
         | Command::Disable { json, .. }
         | Command::Enable { json, .. }
+        | Command::InstallSample { json, .. }
         | Command::InstallService { json }
         | Command::Log { json, .. }
         | Command::Pause { json, .. }
@@ -187,6 +188,7 @@ fn json(command: &Command) -> bool {
         | Command::RunNow { json, .. }
         | Command::RunShow { json, .. }
         | Command::Runs { json, .. }
+        | Command::Samples { json }
         | Command::Shutdown { json }
         | Command::Start { json }
         | Command::Status { json }
@@ -222,6 +224,31 @@ fn answer(command: &Command, paths: &Paths) -> Result<Answer> {
                 .collect::<Vec<_>>();
             Answer::of(text, &json!({ "steps": steps }))
         }
+        Command::Samples { .. } => {
+            let mut text = String::new();
+            for sample in sheprd_automation::samples::ALL {
+                let _ = writeln!(
+                    text,
+                    "{} ({}) [{}]\n    {}",
+                    sample.id, sample.name, sample.schedule, sample.summary
+                );
+            }
+            let samples = sheprd_automation::samples::ALL
+                .iter()
+                .map(|sample| {
+                    json!({
+                        "id": sample.id,
+                        "name": sample.name,
+                        "filename": sample.filename,
+                        "category": sample.category,
+                        "schedule": sample.schedule,
+                        "summary": sample.summary,
+                        "description": sample.description,
+                    })
+                })
+                .collect::<Vec<_>>();
+            Answer::of(text, &json!({ "samples": samples }))
+        }
         Command::Check { file, .. } => check(file),
         _ => with_store(command, paths),
     }
@@ -239,8 +266,49 @@ fn check(file: &Path) -> Result<Answer> {
     Answer::of(text, &json!({ "ok": true, "plan": plan }))
 }
 
+fn needs_write_store(command: &Command) -> bool {
+    match command {
+        Command::Status { .. }
+        | Command::Runs { .. }
+        | Command::RunShow { .. }
+        | Command::Log { .. }
+        | Command::Usage { .. }
+        | Command::Repo {
+            action: RepoAction::List,
+            ..
+        }
+        | Command::Start { .. }
+        | Command::InstallService { .. }
+        | Command::UninstallService { .. }
+        | Command::Help
+        | Command::Version
+        | Command::Samples { .. }
+        | Command::Steps { .. }
+        | Command::Check { .. }
+        | Command::Serve
+        | Command::Watch => false,
+        Command::Approve { .. }
+        | Command::RunNow { .. }
+        | Command::Pause { .. }
+        | Command::Resume { .. }
+        | Command::Disable { .. }
+        | Command::Enable { .. }
+        | Command::Stop { .. }
+        | Command::Repo {
+            action: RepoAction::Add(_) | RepoAction::Remove(_),
+            ..
+        }
+        | Command::Shutdown { .. }
+        | Command::InstallSample { .. } => true,
+    }
+}
+
 fn with_store(command: &Command, paths: &Paths) -> Result<Answer> {
-    let store = Store::open(&paths.database())?;
+    let store = if needs_write_store(command) {
+        Store::open(&paths.database())?
+    } else {
+        Store::open_for_read(&paths.database())?
+    };
     let settings = Settings::read(&paths.settings())?;
     match command {
         Command::Approve { file, hash, .. } => {
@@ -269,15 +337,17 @@ fn with_store(command: &Command, paths: &Paths) -> Result<Answer> {
             Answer::of(watch::render(&status), &status)
         }
         Command::Runs { script, .. } => {
-            let path = script
-                .as_deref()
-                .map(|script| known(&store, script))
-                .transpose()?;
-            let runs = store
-                .runs(path.as_deref(), sheprd_automation::report::RECENT_RUNS)?
-                .iter()
-                .map(|run| report::summary(&store, run))
-                .collect::<Result<Vec<_>>>()?;
+            let runs = store.read_snapshot(|| {
+                let path = script
+                    .as_deref()
+                    .map(|script| known(&store, script))
+                    .transpose()?;
+                store
+                    .runs(path.as_deref(), sheprd_automation::report::RECENT_RUNS)?
+                    .iter()
+                    .map(|run| report::summary(&store, run))
+                    .collect::<Result<Vec<_>>>()
+            })?;
             Answer::of(
                 runs.iter().map(run_line).collect::<Vec<_>>().join("\n"),
                 &runs,
@@ -416,6 +486,7 @@ fn with_store(command: &Command, paths: &Paths) -> Result<Answer> {
             };
             Answer::done(message, None)
         }
+        Command::InstallSample { id, repo, .. } => install_sample(&store, id, repo),
         Command::InstallService { .. } => {
             let exe = std::env::current_exe().map_err(Error::io("herdr-automate"))?;
             let described = service::describe(&exe, paths)?;
@@ -447,11 +518,55 @@ fn with_store(command: &Command, paths: &Paths) -> Result<Answer> {
         }
         Command::Help
         | Command::Version
+        | Command::Samples { .. }
         | Command::Steps { .. }
         | Command::Check { .. }
         | Command::Serve
         | Command::Watch => Answer::of("", &Value::Null),
     }
+}
+
+fn install_sample(store: &Store, id: &str, repo: &Path) -> Result<Answer> {
+    let sample =
+        sheprd_automation::samples::find(id).ok_or_else(|| Error::UnknownSample(id.to_owned()))?;
+    let repo = std::fs::canonicalize(repo).map_err(Error::io(repo))?;
+    if !repo.join(".git").exists() {
+        return Err(Error::NotRepository(repo));
+    }
+    let dir = crate::paths::repository_scripts(&repo);
+    std::fs::create_dir_all(&dir).map_err(Error::io(&dir))?;
+    let dest = dir.join(sample.filename);
+    if dest.exists() {
+        return Err(Error::SampleExists(dest));
+    }
+    std::fs::write(&dest, sample.source).map_err(Error::io(&dest))?;
+    let repo_text = repo.to_string_lossy().into_owned();
+    let now = now();
+    store.add_repo(&repo_text, now)?;
+    let source = Source::read(&dest)?;
+    let plan = Plan::build(&source, Limits::default());
+    let fingerprint = plan
+        .as_ref()
+        .ok()
+        .map(|plan| crate::fingerprint::Fingerprint::of(&source, plan, Some(&repo)));
+    let canonical = std::fs::canonicalize(&dest).unwrap_or(dest);
+    let path_text = canonical.to_string_lossy().into_owned();
+    let row = scan::row(
+        &source,
+        plan.as_ref(),
+        fingerprint.as_ref(),
+        path_text.clone(),
+        Some(&repo),
+        now,
+    );
+    store.put_script(&row)?;
+    Answer::done(
+        format!(
+            "installed sample {} at {path_text}; review and approve it before it runs",
+            sample.name
+        ),
+        None,
+    )
 }
 
 /// A script path as the store knows it.

@@ -3,7 +3,7 @@
 // i18n: migrated
 use super::{SettingsWindow, on_value, ui};
 use crate::{
-    config::{TabLayoutMode, preferences::Preference},
+    config::{TabLayoutMode, TerminalBackend, preferences::Preference},
     herdr_settings::{Edit, TabBarPosition},
     i18n::fl,
     settings_window::remote_history::HostState,
@@ -27,17 +27,11 @@ impl SettingsWindow {
             .map(|&mode| (mode, mode.label()))
             .collect();
         let open = !self.quitting && self.closing.is_none();
-        let mut page = div()
-            .flex()
-            .flex_col()
-            .child(ui::section(
-                theme,
-                &fl!("settings-tabs-section-layout"),
-                None,
-            ))
+        let layout_card = ui::card(theme)
             .child(
                 ui::row(theme, "tabs-layout", fl!("settings-tabs-layout"))
                     .description(fl!("settings-tabs-layout-description"))
+                    .stacked()
                     .control(ui::segmented(
                         theme,
                         "tabs-layout-control",
@@ -60,14 +54,26 @@ impl SettingsWindow {
                     )),
             )
             .child(
-                ui::row(theme, "tabs-herdr-2", fl!("settings-tabs-herdr-2"))
-                    .description(fl!("settings-tabs-herdr-2-description"))
-                    .switch(self.preference_toggle(
-                        "tabs-herdr-2-toggle",
-                        self.config.herdr_2_terminals,
-                        Preference::Herdr2Terminals(!self.config.herdr_2_terminals),
-                        cx,
-                    )),
+                ui::row(
+                    theme,
+                    "tabs-terminal-backend",
+                    fl!("settings-tabs-terminal-backend"),
+                )
+                .control(ui::segmented(
+                    theme,
+                    "tabs-terminal-backend-control",
+                    &[
+                        (TerminalBackend::Herdr, fl!("settings-tabs-backend-herdr")),
+                        (TerminalBackend::Core, fl!("settings-tabs-backend-core")),
+                        #[cfg(feature = "tmux")]
+                        (TerminalBackend::Tmux, fl!("settings-tabs-backend-tmux")),
+                    ],
+                    Some(self.config.terminal_backend),
+                    open,
+                    on_value(cx, |this, choice, _, cx| {
+                        this.save_preference(Preference::TerminalBackend(choice), cx)
+                    }),
+                )),
             )
             .child(
                 ui::row(
@@ -76,6 +82,8 @@ impl SettingsWindow {
                     fl!("settings-tabs-herdr-2-scrollback"),
                 )
                 .description(fl!("settings-tabs-herdr-2-scrollback-description"))
+                .stacked()
+                .last()
                 .control(ui::segmented(
                     theme,
                     "tabs-herdr-2-scrollback-control",
@@ -93,12 +101,8 @@ impl SettingsWindow {
                         this.save_preference(Preference::Herdr2Scrollback(lines), cx)
                     }),
                 )),
-            )
-            .child(ui::section(
-                theme,
-                &fl!("settings-tabs-section-tab-bar"),
-                Some(ui::Source::Herdr),
-            ))
+            );
+        let tab_bar_card = ui::card(theme)
             .child(
                 self.gate_shared(ui::row(
                     theme,
@@ -125,6 +129,7 @@ impl SettingsWindow {
                     "tabs-hide-single",
                     fl!("settings-tabs-hide-single"),
                 ))
+                .last()
                 .switch(
                     ui::toggle(theme, "tabs-hide-single-toggle", hide, ready).when(
                         ready,
@@ -135,12 +140,8 @@ impl SettingsWindow {
                         },
                     ),
                 ),
-            )
-            .child(ui::section(
-                theme,
-                &fl!("settings-tabs-section-closing"),
-                None,
-            ))
+            );
+        let closing_card = ui::card(theme)
             .child(
                 ui::row(theme, "tabs-confirm-tab", fl!("settings-tabs-confirm-tab")).switch(
                     self.preference_toggle(
@@ -180,59 +181,54 @@ impl SettingsWindow {
             .child(
                 ui::row(theme, "tabs-undo-close", fl!("settings-tabs-undo-close"))
                     .description(fl!("settings-tabs-undo-close-description"))
+                    .last()
                     .switch(self.preference_toggle(
                         "tabs-undo-close-toggle",
                         self.config.undo_close_tab.enabled,
                         Preference::UndoCloseTab(!self.config.undo_close_tab.enabled),
                         cx,
                     )),
-            )
-            .child(ui::section(
+            );
+        let panes_card = ui::card(theme).child(
+            ui::row(
                 theme,
-                &fl!("settings-tabs-section-panes"),
-                None,
-            ))
-            .child(
+                "tabs-focus-follows-mouse",
+                fl!("settings-tabs-focus-follows-mouse"),
+            )
+            .description(fl!("settings-tabs-focus-follows-mouse-description"))
+            .last()
+            .switch(self.preference_toggle(
+                "tabs-focus-follows-mouse-toggle",
+                self.config.focus_follows_mouse,
+                Preference::FocusFollowsMouse(!self.config.focus_follows_mouse),
+                cx,
+            )),
+        );
+        let hosts = self.remote_history.hosts();
+        let mut restore_card = ui::card(theme).child(
+            self.gate_shared(
                 ui::row(
                     theme,
-                    "tabs-focus-follows-mouse",
-                    fl!("settings-tabs-focus-follows-mouse"),
+                    "tabs-pane-history",
+                    fl!("settings-tabs-pane-history"),
                 )
-                .description(fl!("settings-tabs-focus-follows-mouse-description"))
-                .switch(self.preference_toggle(
-                    "tabs-focus-follows-mouse-toggle",
-                    self.config.focus_follows_mouse,
-                    Preference::FocusFollowsMouse(!self.config.focus_follows_mouse),
-                    cx,
-                )),
+                .tag(ui::Source::Herdr)
+                .description(fl!("settings-tabs-pane-history-description")),
             )
-            .child(ui::section(
-                theme,
-                &fl!("settings-tabs-section-session-restore"),
-                None,
-            ))
-            .child(
-                self.gate_shared(
-                    ui::row(
-                        theme,
-                        "tabs-pane-history",
-                        fl!("settings-tabs-pane-history"),
-                    )
-                    .tag(ui::Source::Herdr)
-                    .description(fl!("settings-tabs-pane-history-description")),
-                )
-                .switch(
-                    ui::toggle(theme, "tabs-pane-history-toggle", history, ready).when(
-                        ready,
-                        |toggle| {
-                            toggle.on_click(cx.listener(move |this, _, _, cx| {
-                                this.save_shared(Edit::PaneHistory(!history), cx)
-                            }))
-                        },
-                    ),
+            .when(hosts.is_empty(), ui::Row::last)
+            .switch(
+                ui::toggle(theme, "tabs-pane-history-toggle", history, ready).when(
+                    ready,
+                    |toggle| {
+                        toggle.on_click(cx.listener(move |this, _, _, cx| {
+                            this.save_shared(Edit::PaneHistory(!history), cx)
+                        }))
+                    },
                 ),
-            );
-        for (index, host) in self.remote_history.hosts().iter().enumerate() {
+            ),
+        );
+        let host_count = hosts.len();
+        for (index, host) in hosts.iter().enumerate() {
             let (checked, settled) = match &host.state {
                 HostState::Ready(history) => (history.enabled, true),
                 HostState::Saving(history) => (history.enabled, false),
@@ -249,9 +245,10 @@ impl SettingsWindow {
                 HostState::Ready(_) => fl!("settings-tabs-host-ready"),
             };
             let id = format!("tabs-pane-history-host-{index}");
-            page = page.child(
+            restore_card = restore_card.child(
                 ui::row(theme, id.clone(), host.label.clone())
                     .description(note)
+                    .when(index + 1 == host_count, ui::Row::last)
                     .switch(
                         ui::toggle(theme, format!("{id}-toggle"), checked, enabled).when(
                             enabled,
@@ -264,6 +261,38 @@ impl SettingsWindow {
                     ),
             );
         }
-        page
+        div()
+            .flex()
+            .flex_col()
+            .child(ui::section(
+                theme,
+                &fl!("settings-tabs-section-layout"),
+                None,
+            ))
+            .child(layout_card)
+            .child(ui::section(
+                theme,
+                &fl!("settings-tabs-section-tab-bar"),
+                Some(ui::Source::Herdr),
+            ))
+            .child(tab_bar_card)
+            .child(ui::section(
+                theme,
+                &fl!("settings-tabs-section-closing"),
+                None,
+            ))
+            .child(closing_card)
+            .child(ui::section(
+                theme,
+                &fl!("settings-tabs-section-panes"),
+                None,
+            ))
+            .child(panes_card)
+            .child(ui::section(
+                theme,
+                &fl!("settings-tabs-section-session-restore"),
+                None,
+            ))
+            .child(restore_card)
     }
 }

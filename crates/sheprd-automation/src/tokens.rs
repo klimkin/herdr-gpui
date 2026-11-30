@@ -218,10 +218,10 @@ impl Quoting {
     }
 }
 
-/// `{log_tail:2}` as `HERDR_LOG_TAIL_2`.
+/// `{log_tail:2}` as `SHEPRD_LOG_TAIL_2`.
 fn variable(token: &str) -> String {
     let inner = token.trim_start_matches('{').trim_end_matches('}');
-    format!("HERDR_{}", inner.replace(':', "_").to_ascii_uppercase())
+    format!("SHEPRD_{}", inner.replace(':', "_").to_ascii_uppercase())
 }
 
 /// A call with its tokens filled in, ready to hand to the host.
@@ -240,18 +240,73 @@ impl Call {
         let step = match &self.step {
             Step::Agent {
                 harness,
+                mode,
                 prompt,
+                follow_ups,
                 worktree,
                 base,
                 wait,
             } => Step::Agent {
                 harness: fill(harness),
+                mode: *mode,
                 prompt: fill(prompt),
+                follow_ups: follow_ups.iter().map(fill).collect(),
                 worktree: fill_opt(worktree),
                 base: fill_opt(base),
                 wait: *wait,
             },
+            Step::IssueAgents {
+                harness,
+                mode,
+                prompt,
+                follow_ups,
+                base,
+                sort,
+                labels,
+                exclude_labels,
+                limit,
+                once_per,
+                wait,
+            } => Step::IssueAgents {
+                harness: fill(harness),
+                mode: *mode,
+                prompt: fill(prompt),
+                follow_ups: follow_ups.iter().map(fill).collect(),
+                base: fill_opt(base),
+                sort: *sort,
+                labels: labels.clone(),
+                exclude_labels: exclude_labels.clone(),
+                limit: *limit,
+                once_per: *once_per,
+                wait: *wait,
+            },
             Step::Notify { text } => Step::Notify { text: fill(text) },
+            Step::PrAgents {
+                when,
+                prompt,
+                limit,
+                idle_only,
+                once_per,
+                wait,
+            } => Step::PrAgents {
+                when: *when,
+                prompt: fill(prompt),
+                limit: *limit,
+                idle_only: *idle_only,
+                once_per: *once_per,
+                wait: *wait,
+            },
+            Step::PromptAgent {
+                target,
+                prompt,
+                idle_only,
+                wait,
+            } => Step::PromptAgent {
+                target: fill(target),
+                prompt: fill(prompt),
+                idle_only: *idle_only,
+                wait: *wait,
+            },
             Step::Pull { branch } => Step::Pull {
                 branch: fill(branch),
             },

@@ -18,17 +18,44 @@ pub(super) const SELECTED_ALPHA: u32 = 0x38;
 const DIM_OPACITY: f32 = 0.55;
 
 /// A colour and how strongly it shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Wash {
     pub(super) color: u32,
     pub(super) alpha: u32,
 }
 
 /// What one host's rows get: a wash, a dimming, both, or neither.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct HostMark {
     pub(super) wash: Option<Wash>,
     pub(super) dim: bool,
+}
+
+impl crate::SheprdWindow {
+    /// Resolve row colors for this sidebar pass. A host color distinguishes
+    /// devices only while at least two enabled devices share the current scope.
+    pub(super) fn sidebar_host_marks(
+        &self,
+    ) -> impl Fn(&crate::endpoint::Endpoint, bool) -> HostMark + '_ {
+        let multiple = self
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.enabled && self.device_visible(&endpoint.id))
+            .nth(1)
+            .is_some();
+        move |endpoint, selected| {
+            if multiple && endpoint.enabled {
+                HostMark::resolve(
+                    &self.config.sidebar_style,
+                    &endpoint.label,
+                    selected,
+                    &self.theme,
+                )
+            } else {
+                HostMark::default()
+            }
+        }
+    }
 }
 
 impl HostMark {
@@ -98,6 +125,21 @@ impl HostMark {
             )),
             None => row,
         }
+    }
+
+    /// Carry an edge-to-edge row's tint into the margin above it. The gap
+    /// stays outside the clickable row and rounded cards retain their gutters.
+    pub(super) fn gap(self, height: f32, look: &SidebarLook) -> Option<Div> {
+        let wash = self.wash?;
+        (height > 0. && look.inset() == 0. && look.spacing() == 0.).then(|| {
+            div()
+                .absolute()
+                .inset_s(px(0.))
+                .inset_e(px(0.))
+                .top(px(-height))
+                .h(px(height))
+                .bg(rgba((wash.color << 8) | wash.alpha))
+        })
     }
 
     /// As [`Self::apply`] for a row that is already its own card, such as

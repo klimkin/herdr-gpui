@@ -6,16 +6,24 @@ mod activities;
 mod agents;
 mod assist;
 mod auto_accept;
+mod briefs;
 mod change;
 mod display;
 mod endpoint;
+mod excerpt;
 mod frame;
+mod guests;
 mod harnesses;
 mod media;
+mod naming;
 mod notices;
 mod origin;
+mod pull_requests;
 mod questions;
 mod revisions;
+mod sent_notes;
+mod settings;
+mod threads;
 mod wire;
 
 fn text(id: u64, kind: fn(String) -> EntryKind, value: &str) -> Entry {
@@ -30,7 +38,16 @@ fn agent(id: u64, value: &str) -> Entry {
 }
 
 fn user(id: u64, value: &str) -> Entry {
-    text(id, |text| EntryKind::User { text, files: 0 }, value)
+    text(
+        id,
+        |text| EntryKind::User {
+            guest: None,
+            text,
+            files: 0,
+            note: None,
+        },
+        value,
+    )
 }
 
 fn tool(id: u64, status: ToolStatus) -> Entry {
@@ -51,6 +68,7 @@ fn tool(id: u64, status: ToolStatus) -> Entry {
 
 fn permission(id: u64) -> Permission {
     Permission {
+        guest: None,
         call_id: Some("call-1".to_owned()),
         id: PermissionId(id),
         options: vec![PermissionOption {

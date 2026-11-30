@@ -12,27 +12,35 @@
 mod api;
 mod assets;
 pub(crate) mod attention;
+mod favorites;
+mod fleet;
 mod fragments;
 mod github;
 mod hosts;
 mod indicators;
 mod kept;
+pub(crate) mod labels;
 mod log;
 mod nearby;
 mod origins;
 mod pace;
+pub(crate) mod prompt;
+mod read;
 mod relay;
 mod render;
+mod shared_files;
 mod shortcuts;
 mod stream;
 mod tags;
 mod terminal;
+pub(crate) mod test_push;
 mod typed;
 mod update;
 mod uploads;
 mod workspace;
 
-pub(crate) use api::{NEW_CHAT_WAIT, check_new_workspace, parse_agent};
+pub(crate) use api::{NEW_CHAT_WAIT, check_new_workspace, parse_agent, valid_branch};
+pub(crate) use favorites::{Kept as Favorites, follow_boot as follow_favorite_boot};
 pub(crate) use fragments::folders;
 pub(crate) use indicators::{Indicators, Look};
 pub(crate) use log::report_limit;
@@ -59,7 +67,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{any, get, post},
 };
 use serde_json::json;
 use std::{
@@ -74,9 +82,9 @@ const BODY_LIMIT: usize = 320 * 1024;
 
 /// What every request reads.
 pub(crate) struct State {
-    /// Live Activity pushes for the iOS companion, when the user set up an
-    /// APNs key.
-    pub(crate) apns: Option<crate::apns::Sender>,
+    /// How APNs pushes for the iOS companion leave: through the push relay,
+    /// or not at all.
+    pub(crate) apns: crate::apns::Delivery,
     /// `Auth::apps`: origins of apps installed from other computers.
     pub(crate) apps: Arc<RwLock<Vec<String>>>,
     pub(crate) auth: Mutex<Auth>,
@@ -87,7 +95,14 @@ pub(crate) struct State {
     pub(crate) computer: String,
     /// Streams open per device.
     pub(crate) connected: Mutex<HashMap<DeviceId, usize>>,
+    /// Phones agents may drive, and drives waiting for them.
+    pub(crate) drivers: crate::native::drive::Drivers,
+    /// This computer's favorite agents, which its phones and desktops share.
+    pub(crate) favorites: Favorites,
+    pub(crate) labels: labels::Labels,
     pub(crate) fingerprint: String,
+    /// The fleet, when its key could be read or made.
+    pub(crate) fleet: Option<Arc<crate::fleet::Fleet>>,
     pub(crate) github: crate::native::changes::github::Reader,
     pub(crate) hub: Arc<Hub>,
     /// Lending this computer's GitHub sign-ins to phones, and which
@@ -106,16 +121,27 @@ pub(crate) struct State {
     /// What phones have looked at, for the badge.
     pub(crate) opened: attention::Opened,
     pub(crate) port: u16,
+    /// What each terminal agent last said, for its row.
+    pub(crate) previews: crate::native::previews::Previews,
     pub(crate) privacy: Privacy,
     pub(crate) pull_requests:
         tokio::sync::watch::Sender<Arc<crate::control::pull_requests::PullRequests>>,
+    /// The desktop's browser tabs, as Sheprd last sent them.
+    pub(crate) browser_tabs:
+        tokio::sync::watch::Sender<Arc<crate::control::browser_tabs::BrowserTabs>>,
     pub(crate) push: Option<Sender>,
+    /// How the last APNs push of each kind went.
+    pub(crate) pushes: crate::apns::Ledger,
+    pub(crate) launches: crate::server::live::Launches,
     /// The relays this computer listens on, when any are set.
     pub(crate) relay: Option<Arc<crate::relay::Relays>>,
     /// How often each address may write a phone's error to the log.
     pub(crate) reports: Mutex<auth::RateLimiter<std::net::IpAddr>>,
     /// Origins served before, which an installed app may still send.
     pub(crate) seen: Mutex<Origins>,
+    /// Host-side read-only session sharing coordinator; starts no routes until
+    /// the owner confirms creating a share.
+    pub(crate) sharing: Option<Arc<crate::sharing::service::Service>>,
     /// This computer's text shortcuts, which its phones and desktops share.
     pub(crate) shortcuts: Shortcuts,
     /// This computer's tags, which its phones and desktops share.
@@ -217,6 +243,10 @@ pub(crate) fn router(state: Shared) -> Router {
             "/api/chat/{pane}/upload",
             post(api::upload).layer(DefaultBodyLimit::max(uploads::MAX_UPLOAD + 1024)),
         )
+        .route(
+            "/api/agent/snapshot",
+            post(api::snapshot).layer(DefaultBodyLimit::max(uploads::MAX_UPLOAD + 1024)),
+        )
         .route("/api/workspaces", post(api::create_workspace))
         .route("/api/workspaces/{workspace}/chats", post(api::start_chat))
         .route(
@@ -227,13 +257,26 @@ pub(crate) fn router(state: Shared) -> Router {
         .route("/api/relay", get(relay::info).post(relay::enroll))
         .route(
             "/api/apns",
-            post(api::register_apns).layer(DefaultBodyLimit::max(16 * 1024)),
+            // 32 activities, each a token or a relay handle of up to 2 KiB.
+            post(api::register_apns).layer(DefaultBodyLimit::max(96 * 1024)),
+        )
+        .route(
+            "/api/apns/test",
+            post(test_push::send).layer(DefaultBodyLimit::max(1024)),
         )
         .route("/api/term/{pane}/keys", post(terminal::keys))
         .route("/api/term/{pane}/paste", post(terminal::paste))
         .route(
+            "/api/term/{pane}/prompt",
+            get(prompt::get).post(prompt::choose),
+        )
+        .route(
             "/api/term/{pane}/upload",
             post(terminal::upload).layer(DefaultBodyLimit::max(uploads::MAX_UPLOAD + 1024)),
+        )
+        .route(
+            "/api/term/{pane}/file",
+            post(terminal::file).layer(DefaultBodyLimit::max(uploads::MAX_FILE + 1024)),
         )
         .route("/api/term/{pane}/action", post(terminal::action))
         .route("/api/term/{pane}/rename", post(terminal::rename))
@@ -244,16 +287,43 @@ pub(crate) fn router(state: Shared) -> Router {
             post(crate::native::summarize),
         )
         .route("/api/v2/chat/{pane}/title", post(crate::native::title))
+        .route("/api/v2/fleet", get(fleet::status))
+        .route(
+            "/api/v2/fleet/join",
+            post(fleet::join).layer(DefaultBodyLimit::max(fleet::MAX_JOIN_BODY)),
+        )
+        .route(
+            "/api/v2/fleet/sync",
+            post(fleet::sync).layer(DefaultBodyLimit::max(fleet::MAX_SYNC_BODY)),
+        )
+        .route("/api/v2/pair/voice", post(api::pair_voice))
         .route("/api/v2/github/token", get(crate::native::github::token))
+        .route("/api/v2/files/{key}", get(shared_files::download))
         .route("/api/v2/home", get(crate::native::get_home))
+        .route(
+            "/api/v2/browser/{tab}/page",
+            any(crate::native::browser_page::page),
+        )
+        .route(
+            "/api/v2/browser/{tab}/page/",
+            any(crate::native::browser_page::page),
+        )
+        .route(
+            "/api/v2/browser/{tab}/page/{*path}",
+            any(crate::native::browser_page::page),
+        )
         .route("/api/v2/hosts", get(hosts::list))
         .route(
             "/api/v2/hosts/relay",
             post(hosts::relay).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route("/api/v2/hosts/{host}/pair", post(hosts::pair))
+        .route("/api/v2/favorites", post(favorites::post))
+        .route("/api/v2/read", post(read::post))
         .route("/api/v2/live", get(crate::native::live))
         .route("/api/v2/new", get(crate::native::new_options))
+        .route("/api/v2/new/sources", get(crate::native::new_sources))
+        .route("/api/v2/projects", post(crate::native::create_project))
         .route("/api/v2/search", get(crate::native::search))
         .route(
             "/api/v2/shortcuts",
@@ -327,8 +397,18 @@ pub(crate) fn router(state: Shared) -> Router {
 /// computer's other origins.
 async fn security_headers(request: Request, next: Next) -> Response {
     let api = request.uri().path().starts_with("/api/") || request.uri().path().starts_with("/f/");
+    let page = is_browser_page(request.uri().path());
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
+    // A desktop tab's page keeps its own policy: the phone shows it in a
+    // view of its own, under an origin of its own, never this app's.
+    if page {
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        return response;
+    }
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
@@ -350,6 +430,17 @@ async fn security_headers(request: Request, next: Next) -> Response {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     response
+}
+
+/// Whether `path` is under a browser tab's served page.
+fn is_browser_page(path: &str) -> bool {
+    path.strip_prefix("/api/v2/browser/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(tab, rest)| {
+            !tab.is_empty()
+                && tab.bytes().all(|b| b.is_ascii_digit())
+                && (rest == "page" || rest.starts_with("page/"))
+        })
 }
 
 /// Whether `path` claims a pairing or asks how a claim stands: exactly
@@ -415,6 +506,23 @@ async fn cors(Extract(state): Extract<Shared>, request: Request, next: Next) -> 
     response
 }
 
+/// How a phone hears of a fleet failure: what it sent is refused, the
+/// fleet is not there, or this computer failed.
+fn fleet_status(error: &crate::fleet::Error) -> StatusCode {
+    use crate::fleet::{Error, bluetooth, joins};
+    match error {
+        Error::NoFleet => StatusCode::CONFLICT,
+        Error::Joins(joins::Error::Full) => StatusCode::TOO_MANY_REQUESTS,
+        Error::Joins(joins::Error::Removed) => StatusCode::FORBIDDEN,
+        Error::Joins(_) | Error::Log(_) => StatusCode::BAD_REQUEST,
+        Error::Bluetooth(bluetooth::Error::NotClaimant | bluetooth::Error::Removed) => {
+            StatusCode::FORBIDDEN
+        }
+        Error::Bluetooth(_) => StatusCode::CONFLICT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
 pub(crate) fn allowed_origin(origins: &[String], origin: &str) -> bool {
     origins.iter().any(|allowed| allowed == origin)
 }
@@ -462,6 +570,8 @@ pub(crate) enum ApiError {
     Auth(#[from] auth::Error),
     #[error(transparent)]
     Changes(#[from] crate::native::changes::Error),
+    #[error(transparent)]
+    Fleet(#[from] crate::fleet::Error),
     #[error("that is not a folder you can start a workspace in")]
     Folder,
     #[error(transparent)]
@@ -475,7 +585,11 @@ pub(crate) enum ApiError {
     #[error("not found")]
     NotFound,
     #[error(transparent)]
+    Project(#[from] crate::native::project::Error),
+    #[error(transparent)]
     Push(#[from] crate::push::Error),
+    #[error(transparent)]
+    Source(#[from] crate::native::SourceError),
     #[error("too many connections from this device")]
     TooManyStreams,
     #[error("sign in again")]
@@ -494,14 +608,16 @@ impl IntoResponse for ApiError {
             Self::Agent(error) => error.status(),
             Self::Changes(error) => error.status(),
             Self::GitHub(error) => error.status(),
+            Self::Project(error) => error.status(),
+            Self::Source(error) => error.status(),
             Self::TooManyStreams => StatusCode::TOO_MANY_REQUESTS,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Auth(auth::Error::RateLimited | auth::Error::NearbyBusy) => {
                 StatusCode::TOO_MANY_REQUESTS
             }
-            Self::Auth(auth::Error::NearbyExhausted | auth::Error::NoPairing) => {
-                StatusCode::CONFLICT
-            }
+            Self::Auth(
+                auth::Error::NearbyExhausted | auth::Error::NoPairing | auth::Error::RelayKeysTaken,
+            ) => StatusCode::CONFLICT,
             Self::Auth(auth::Error::UnknownNearby) => StatusCode::NOT_FOUND,
             Self::Auth(auth::Error::UnknownDevice) => StatusCode::FORBIDDEN,
             Self::Auth(auth::Error::Links(auth::links::Error::UnknownHost)) => {
@@ -528,7 +644,9 @@ impl IntoResponse for ApiError {
                     | crate::ssh_access::Error::UnknownUser,
                 ),
             ) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Fleet(error) => fleet_status(error),
             Self::Update(update::Error::AppClosed) => StatusCode::CONFLICT,
+            Self::App(crate::app::Error::Favorites(_)) => StatusCode::BAD_REQUEST,
             Self::App(_) | Self::Upload(uploads::Error::Write(_)) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -544,6 +662,7 @@ impl IntoResponse for ApiError {
                 | crate::hub::ConvertError::Refused(_),
             ))
             | Self::Hub(crate::hub::Error::SessionOnHerdr2) => StatusCode::CONFLICT,
+            Self::Hub(error) if error.worktree_kept() => StatusCode::CONFLICT,
             Self::Hub(_) | Self::NoPush => StatusCode::SERVICE_UNAVAILABLE,
         };
         // The request line only has the status. A computer without push

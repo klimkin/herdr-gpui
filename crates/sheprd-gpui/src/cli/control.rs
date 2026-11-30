@@ -7,9 +7,15 @@ mod batch;
 mod browser;
 mod chat;
 mod exec;
+mod fleet;
 mod hosts;
+mod machine_agent;
+#[cfg(feature = "mcp")]
+mod mcp;
 mod memory;
+mod modal;
 mod mods;
+mod phone;
 mod remote;
 mod settings;
 mod tabs;
@@ -17,24 +23,32 @@ mod work;
 
 use super::CliError;
 pub(crate) use super::args::Args;
-pub use crate::control::{Cursor, EventKind, FontSize, Script, Size, Sound, Switch, ZoomChange};
+pub use crate::control::{
+    Cursor, EventKind, FontSize, MachineButton, MachineModifier, Script, Size, Sound, Switch,
+    ZoomChange,
+};
 pub use app::{AppCommand, UiCommand, WindowCommand};
 pub use batch::BatchCommand;
 pub use browser::{BrowserCommand, Placement};
-pub use chat::ChatCommand;
+pub use chat::{BriefSource, ChatCommand, ChatPrCommand};
 pub use exec::ExecCommand;
+pub use fleet::FleetCommand;
 pub use hosts::{
     AutomationCommand, CloudCommand, HostCommand, PortsCommand, PrCommand, SecurityCommand,
 };
+#[cfg(feature = "mcp")]
+pub use mcp::{McpClient, McpCommand};
 pub use memory::{MemoryAdd, MemoryCommand};
+pub use modal::ModalCommand;
 pub use mods::ModCommand;
+pub use phone::{PhoneCommand, PhoneTarget};
 pub use remote::RemoteCommand;
 pub use settings::{
     CaffeineCommand, ConfigCommand, IntegrationsCommand, KeybindsCommand, LanguageCommand,
     SoundCommand, ThemeCommand, UpdateCommand,
 };
 use std::ffi::OsString;
-pub use tabs::{CodeCommand, FileAt, Items, OrchestratorCommand, TabCommand};
+pub use tabs::{CodeCommand, FileAt, Items, MachineCommand, OrchestratorCommand, TabCommand};
 pub use work::{CheckpointCommand, FanOut, NotesCommand, WaitFor, WorktreeCommand};
 
 /// What to do, and how the answer is printed.
@@ -66,12 +80,17 @@ pub enum ControlCommand {
     Tab(TabCommand),
     Code(CodeCommand),
     Devices,
+    Machine(MachineCommand),
     Orchestrator(OrchestratorCommand),
     Review,
     Chat(ChatCommand),
     Px0,
+    Labels(sheprd_remote_control::control::labels::Command),
     Notes(NotesCommand),
     Memory(MemoryCommand),
+    /// `sheprd mcp`: an MCP server on stdio, or a client's configuration.
+    #[cfg(feature = "mcp")]
+    Mcp(McpCommand),
     Worktree(WorktreeCommand),
     /// Every kind of note the user sent this pane: page, review, terminal.
     Feedback {
@@ -103,8 +122,14 @@ pub enum ControlCommand {
     Security(SecurityCommand),
     Automation(AutomationCommand),
     Remote(RemoteCommand),
+    /// The fleet: what the daemon keeps, and Settings > Fleet's questions.
+    Fleet(FleetCommand),
     /// The mods the window runs; `check` runs here.
     Mod(ModCommand),
+    /// Persistent window/global modals, secret vault, progress pill, runbooks, and cues.
+    Modal(ModalCommand),
+    /// Agents driving a paired phone's app.
+    Phone(PhoneCommand),
     Search {
         files: bool,
         query: String,
@@ -173,6 +198,10 @@ pub const FAMILIES: &[(&str, &str)] = &[
     ),
     ("devices", "Open the Devices overview"),
     (
+        "machine",
+        "Virtual Macs: show, list, set up, suspend, or delete one",
+    ),
+    (
         "orchestrator",
         "A repository's issues, pull requests, and runs",
     ),
@@ -182,10 +211,19 @@ pub const FAMILIES: &[(&str, &str)] = &[
         "Native views of herdr-acp chats: start one, list them, show or hide one",
     ),
     ("px0", "Open px0 on the caller's local checkout"),
+    (
+        "labels",
+        "Manage agent and worktree tags shown on paired phones",
+    ),
     ("notes", "Notes kept on worktrees"),
     (
         "memory",
         "What agents learned about a repository, shared by its worktrees",
+    ),
+    #[cfg(feature = "mcp")]
+    (
+        "mcp",
+        "Serve Sheprd's tools to MCP clients, or print a client's setup",
     ),
     (
         "worktree",
@@ -234,8 +272,20 @@ pub const FAMILIES: &[(&str, &str)] = &[
         "Remote control from a phone: status, pairing, and paired devices",
     ),
     (
+        "fleet",
+        "Your computers and phones as one fleet: members, hosts, removing",
+    ),
+    (
+        "phone",
+        "Show the person a screen or a note in the phone app, or read its screen",
+    ),
+    (
         "mod",
         "Mods: list, reload, read logs, or check a mod folder",
+    ),
+    (
+        "modal",
+        "Persistent window/global modals, secret vault, progress pill, runbooks, and cues",
     ),
     ("search", "Find a symbol or a file in the focused checkout"),
     ("config", "Sheprd settings: path, get, set, reload, check"),
@@ -357,6 +407,7 @@ fn command(family: &'static str, args: &mut Args) -> Result<ControlCommand, CliE
             tabs::open_only(args)?;
             ControlCommand::Devices
         }
+        "machine" => ControlCommand::Machine(tabs::machine(args)?),
         "orchestrator" => ControlCommand::Orchestrator(tabs::orchestrator(args)?),
         "review" => {
             tabs::open_only(args)?;
@@ -367,8 +418,15 @@ fn command(family: &'static str, args: &mut Args) -> Result<ControlCommand, CliE
             tabs::open_only(args)?;
             ControlCommand::Px0
         }
+        "labels" => ControlCommand::Labels(
+            sheprd_remote_control::control::labels::Command::parse(args.take_all()).map_err(
+                |_| CliError::InvalidValue(sheprd_remote_control::control::labels::USAGE),
+            )?,
+        ),
         "notes" => ControlCommand::Notes(work::notes(args)?),
         "memory" => ControlCommand::Memory(memory::memory(args)?),
+        #[cfg(feature = "mcp")]
+        "mcp" => ControlCommand::Mcp(mcp::mcp(args)?),
         "worktree" => ControlCommand::Worktree(work::worktree(args)?),
         "feedback" => ControlCommand::Feedback {
             wait: wait_option(args, "--wait")?,
@@ -401,7 +459,10 @@ fn command(family: &'static str, args: &mut Args) -> Result<ControlCommand, CliE
         "security" => ControlCommand::Security(hosts::security(args)?),
         "automation" => ControlCommand::Automation(hosts::automation(args)?),
         "remote" => ControlCommand::Remote(remote::remote(args)?),
+        "fleet" => ControlCommand::Fleet(fleet::fleet(args)?),
+        "phone" => ControlCommand::Phone(phone::phone(args)?),
         "mod" => ControlCommand::Mod(mods::command(args)?),
+        "modal" => ControlCommand::Modal(modal::command(args)?),
         "search" => {
             let files = match args.verb().as_ref().and_then(|verb| verb.to_str()) {
                 Some("symbol" | "symbols") => false,

@@ -4,9 +4,11 @@ use super::*;
 fn kept_dialog_requests_cannot_smuggle_force_or_a_different_host() {
     for op in [
         WorkOp::KeptList {},
+        WorkOp::ProjectGroups {},
         WorkOp::KeptOpen {},
         WorkOp::KeptDelete {},
         WorkOp::KeptCreate {
+            backend: Some(sheprd_backend::WorktreeBackend::TMUX),
             branch: Some("feature/remote".into()),
         },
     ] {

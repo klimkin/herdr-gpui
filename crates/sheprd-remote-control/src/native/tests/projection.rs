@@ -2,7 +2,9 @@
 //! requests of the same boot.
 
 use super::*;
-use crate::control::pull_requests::{PullRequests, Tone, UnopenedBranch, WorkspacePullRequest};
+use crate::control::pull_requests::{
+    PullRequests, Tone, UncommittedCheckout, UnopenedBranch, WorkspacePullRequest,
+};
 use model::{Home, Run, Sources};
 use sheprd_chat_protocol::Status;
 
@@ -28,14 +30,17 @@ fn pull_requests(boot: &str, branch: &str) -> PullRequests {
             tone: Tone::Ready,
         }],
         unopened: Vec::new(),
+        uncommitted: Vec::new(),
     }
 }
 
 fn project(summaries: HashMap<String, Summary>, pull_requests: &PullRequests) -> Home {
     Home::project(Sources {
+        labels: &Default::default(),
         checkouts: &Default::default(),
         recognized: &Default::default(),
         computer: "Studio",
+        favorites: &Default::default(),
         fingerprint: "FP",
         layout: &layout(EndpointId::random()),
         load: None,
@@ -44,6 +49,7 @@ fn project(summaries: HashMap<String, Summary>, pull_requests: &PullRequests) ->
         shortcuts_ms: 0,
         tags: Default::default(),
         version: "20261106.1",
+        unread: &Default::default(),
         waiting: 0,
     })
 }
@@ -108,6 +114,7 @@ fn commits_without_a_pull_request_show_only_for_the_same_boot_and_branch() {
             branch: branch.into(),
             commits: 4,
         }],
+        uncommitted: Vec::new(),
     };
     let commits =
         |update: &PullRequests| project(HashMap::new(), update).workspaces[0].unopened_commits;
@@ -115,6 +122,26 @@ fn commits_without_a_pull_request_show_only_for_the_same_boot_and_branch() {
     assert_eq!(commits(&waiting(&boot, "main")), Some(4));
     assert_eq!(commits(&waiting("other", "main")), None);
     assert_eq!(commits(&waiting(&boot, "other")), None);
+}
+
+#[test]
+fn uncommitted_changes_show_only_for_the_same_boot_and_branch() {
+    let dirty = |boot: &str, branch: &str| PullRequests {
+        boot_id: boot.into(),
+        uncommitted: vec![UncommittedCheckout {
+            workspace_id: "w1".into(),
+            cwd: "/work".into(),
+            branch: branch.into(),
+        }],
+        ..PullRequests::default()
+    };
+    let shown = |update: &PullRequests| project(HashMap::new(), update).workspaces[0].uncommitted;
+    let boot = layout(EndpointId::random()).boot;
+    assert!(shown(&dirty(&boot, "main")));
+    assert!(!shown(&dirty("other", "main")));
+    assert!(!shown(&dirty(&boot, "other")));
+    let json = serde_json::to_value(project(HashMap::new(), &PullRequests::default())).unwrap();
+    assert!(json["workspaces"][0].get("uncommitted").is_none());
 }
 
 #[test]
@@ -157,4 +184,54 @@ fn a_terminal_names_the_pane_its_menu_may_move_into_a_chat() {
     none.convert = None;
     let wire = serde_json::to_value(&none).unwrap();
     assert!(wire.get("convert").is_none());
+}
+
+#[test]
+fn browser_tabs_are_listed_in_their_workspace_for_the_same_boot() {
+    use crate::control::browser_tabs::{BrowserTab, BrowserTabs, TabPage};
+    let tab = |id, page| BrowserTab {
+        id,
+        workspace_id: "w1".into(),
+        title: String::new(),
+        page,
+    };
+    let tabs = BrowserTabs {
+        boot_id: "b".into(),
+        tabs: vec![
+            tab(
+                3,
+                TabPage::File {
+                    root: "/tmp/mocks".into(),
+                    entry: "v1/My Mock.html".into(),
+                },
+            ),
+            tab(
+                4,
+                TabPage::Web {
+                    url: "http://localhost:5173/app?x=1#/settings".into(),
+                },
+            ),
+            tab(
+                5,
+                TabPage::Web {
+                    url: "https://docs.rs/".into(),
+                },
+            ),
+        ],
+        theme_css: String::new(),
+    };
+    let mut home = project(HashMap::new(), &PullRequests::default());
+    home.list_browsers(&tabs, "other boot");
+    assert!(home.workspaces[0].browsers.is_empty());
+    home.list_browsers(&tabs, "b");
+    let json = serde_json::to_value(&home.workspaces[0].browsers).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!([
+            {"tab": "3", "title": "My Mock.html", "kind": "file", "start": "/v1/My%20Mock.html"},
+            {"tab": "4", "title": "localhost", "kind": "web",
+             "url": "http://localhost:5173/app?x=1#/settings", "start": "/app?x=1#/settings"},
+            {"tab": "5", "title": "docs.rs", "kind": "web", "url": "https://docs.rs/"},
+        ])
+    );
 }

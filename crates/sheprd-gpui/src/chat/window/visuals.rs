@@ -4,7 +4,7 @@
 use crate::{
     SheprdWindow,
     browser::Shown,
-    chat::visual::{self, DiagramStyle, Job, Output, VisualId},
+    chat::visual::{self, Job, MathStyle, Output, VisualId},
 };
 use gpui::{App, AppContext as _, Context, Window};
 use std::rc::Rc;
@@ -56,6 +56,14 @@ impl SheprdWindow {
     /// The chat panes on screen: the window's terminal group's, then those
     /// of the herdr-core tabs shown. A popup covers the terminal's.
     fn visible_chat_panes(&self, cx: &App) -> Vec<String> {
+        let mut visible = self.on_screen_chat_panes(cx);
+        visible.retain(|pane| self.chats.shown(pane));
+        visible
+    }
+
+    /// The keys of the panes on screen that could show a chat, attached
+    /// or not, so discovery attaches them before any other.
+    pub(in crate::chat) fn on_screen_chat_panes(&self, cx: &App) -> Vec<String> {
         let primary = self.primary_group();
         let groups = self.drawn_group_slots();
         let terminal_shown = self.live.surface_ready()
@@ -89,7 +97,6 @@ impl SheprdWindow {
                 }
             }
         }
-        visible.retain(|pane| self.chats.shown(pane));
         visible
     }
 
@@ -107,8 +114,7 @@ impl SheprdWindow {
             return Vec::new();
         }
         let font = self.chat_font();
-        let style = DiagramStyle::of(&self.theme, &font);
-        let renderer = cx.svg_renderer();
+        let style = MathStyle::of(&self.theme, &font);
         let start = self.chats.visual_cursor % visible.len();
         let mut claimed = Vec::new();
         // Each pane holds at most `MAX_RUNNING`, so that many rounds offer
@@ -125,7 +131,7 @@ impl SheprdWindow {
             claimed.extend(
                 pane.prepared
                     .visuals
-                    .jobs_within(1, &style, &renderer)
+                    .jobs_within(1, &style)
                     .into_iter()
                     .map(|job| Claimed {
                         generation: pane.prepared.visuals.generation.clone(),

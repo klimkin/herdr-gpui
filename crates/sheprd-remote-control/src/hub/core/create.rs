@@ -7,19 +7,37 @@
 //! the endpoint is chosen here and kept as a label.
 
 use super::{Error, HubError, Result, Source, lock, pane_id, worktree};
-use crate::hub::Layout;
+use crate::hub::{Launcher, Layout, new_workspace::Landing};
 use serde_json::{Value, json};
 use sheprd_chat_protocol::{Agent, ENDPOINT_ENV, EndpointId, TOKEN};
 use sheprd_core_client::wire::Run;
-use sheprd_session::{Labelled, NEW_WORKSPACE_LABEL, SESSION_LABEL, WORKSPACE_LABEL};
+use sheprd_session::{
+    Labelled, NEW_WORKSPACE_LABEL, NEW_WORKSPACE_TITLE_LABEL, SESSION_LABEL, WORKSPACE_LABEL,
+};
+
+/// A worktree to make for new work from a phone.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::hub) struct NewCheckout<'a> {
+    /// A folder of the repository.
+    pub(in crate::hub) repository: &'a str,
+    pub(in crate::hub) branch: &'a str,
+    /// Where a new branch starts; unused when the branch exists locally.
+    pub(in crate::hub) base: &'a str,
+    /// Where checkouts go; `None` when this user has no home.
+    pub(in crate::hub) root: Option<&'a Path>,
+}
 
 /// Where new work from a phone belongs, which Sheprd gives it a tab in.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::hub) enum Place<'a> {
     /// A workspace that exists.
     Workspace(Labelled<'a>),
-    /// A new workspace in this folder, which Sheprd keeps.
-    New(&'a str),
+    /// A new workspace in this folder, which Sheprd keeps, named `title`
+    /// when the person gave one.
+    New {
+        cwd: &'a str,
+        title: Option<&'a str>,
+    },
 }
 use std::{
     collections::{BTreeMap, HashMap},
@@ -47,14 +65,14 @@ impl Source {
     pub(in crate::hub) fn open_chat(
         &self,
         agent: Agent,
-        program: &Path,
+        launcher: &Launcher,
         cwd: &str,
         place: Option<Place<'_>>,
     ) -> Result<String> {
         let endpoint = EndpointId::random().to_string();
         let mut labels = place_labels(place);
         labels.insert(TOKEN, endpoint.as_str());
-        let argv = [program.to_string_lossy().into_owned(), agent.to_string()];
+        let argv = launcher.argv(agent);
         self.run(&Run {
             argv: &argv,
             cwd: Some(cwd).filter(|cwd| !cwd.is_empty()),
@@ -69,31 +87,50 @@ impl Source {
         })
     }
 
-    /// A chat as [`Self::open_chat`], in a new worktree of `cwd` on `branch`
-    /// under `root`. Answers its pane and the new checkout's folder.
-    pub(in crate::hub) fn open_worktree_chat(
+    /// A chat with `agent`, or a shell, in `cwd`.
+    pub(in crate::hub) fn open_landing(
         &self,
-        agent: Agent,
-        program: &Path,
+        landing: &Landing,
         cwd: &str,
-        branch: &str,
-        root: Option<&Path>,
+        place: Option<Place<'_>>,
+    ) -> Result<String> {
+        match landing {
+            Landing::Chat(agent, launcher) => self.open_chat(*agent, launcher, cwd, place),
+            Landing::Shell => self.open_shell(cwd, place),
+        }
+    }
+
+    /// [`Self::open_landing`] in a worktree of `new.repository` on
+    /// `new.branch` under `new.root`: a new branch from `new.base`, or the
+    /// local branch as it is. Answers its pane and the checkout's folder.
+    pub(in crate::hub) fn open_worktree(
+        &self,
+        landing: &Landing,
+        new: NewCheckout<'_>,
+        title: Option<&str>,
     ) -> Result<(String, String)> {
-        let root = root.ok_or(worktree::Error::NoHome).map_err(Error::from)?;
-        let repository = Path::new(cwd);
-        let checkout =
-            worktree::add(repository, branch, "HEAD", root, || false).map_err(Error::from)?;
+        let root = new
+            .root
+            .ok_or(worktree::Error::NoHome)
+            .map_err(Error::from)?;
+        let repository = Path::new(new.repository);
+        let added = worktree::add_or_checkout(repository, new.branch, new.base, root, || false)
+            .map_err(Error::from)?;
         // A new workspace of its own, in the new checkout.
-        let checkout = checkout.to_string_lossy().into_owned();
-        let started = self.open_chat(agent, program, &checkout, Some(Place::New(&checkout)));
-        let folder = Path::new(&checkout);
+        let checkout = added.checkout.to_string_lossy().into_owned();
+        let place = Place::New {
+            cwd: &checkout,
+            title,
+        };
+        let started = self.open_landing(landing, &checkout, Some(place));
         if let Err(error) = &started {
+            let branch = new.branch;
             // A retry must find the branch free, but only a start that
             // surely ran nothing may go: a chat may be working in the
             // checkout after any other failure.
             if !ran_nothing(error) {
                 tracing::warn!(%error, %branch, "A worktree stayed: its chat may have started");
-            } else if let Err(error) = worktree::remove(repository, folder, branch) {
+            } else if let Err(error) = worktree::remove_added(repository, &added, branch) {
                 tracing::warn!(%error, %branch, "A worktree without a chat stayed");
             }
         }
@@ -141,25 +178,35 @@ impl Source {
             }
             (core, addresses)
         };
-        // Each one ended is gone from the list, even if a later one fails.
+        self.end_terminals(&core, &addresses)?;
+        Ok(json!({}))
+    }
+
+    /// Ends the terminals at `addresses`, chats as their recovery expects.
+    /// Each one ended is gone from the list, even if a later one fails.
+    pub(super) fn end_terminals(
+        &self,
+        core: &sheprd_core_client::Core,
+        addresses: &[String],
+    ) -> Result<()> {
         for address in addresses {
             let terminal = lock(&self.state)
                 .terminals
                 .iter()
-                .find(|terminal| terminal.address == address)
+                .find(|terminal| &terminal.address == address)
                 .cloned();
             if let Some(terminal) = terminal {
-                sheprd_core_client::chat_recovery::close_terminal(&core, &terminal)?;
+                sheprd_core_client::chat_recovery::close_terminal(core, &terminal)?;
             } else {
-                core.kill(&address)?;
+                core.kill(address)?;
             }
             let mut state = lock(&self.state);
-            state.screens.remove(&address);
+            state.screens.remove(address);
             state
                 .terminals
-                .retain(|terminal| terminal.address != address);
+                .retain(|terminal| &terminal.address != address);
         }
-        Ok(json!({}))
+        Ok(())
     }
 }
 
@@ -194,7 +241,7 @@ pub(super) fn tab_panes(layout: &Layout) -> HashMap<String, Vec<String>> {
 
 /// The labels naming where `place` is, when it is somewhere Sheprd could
 /// keep a tab.
-fn place_labels(place: Option<Place<'_>>) -> BTreeMap<&'static str, &str> {
+pub(in crate::hub) fn place_labels(place: Option<Place<'_>>) -> BTreeMap<&'static str, &str> {
     match place {
         Some(Place::Workspace(workspace)) if sheprd_session::tab_workspace(workspace.id) => {
             let mut labels = BTreeMap::from([(WORKSPACE_LABEL, workspace.id)]);
@@ -203,8 +250,12 @@ fn place_labels(place: Option<Place<'_>>) -> BTreeMap<&'static str, &str> {
             }
             labels
         }
-        Some(Place::New(cwd)) if Path::new(cwd).is_absolute() => {
-            BTreeMap::from([(NEW_WORKSPACE_LABEL, cwd)])
+        Some(Place::New { cwd, title }) if Path::new(cwd).is_absolute() => {
+            let mut labels = BTreeMap::from([(NEW_WORKSPACE_LABEL, cwd)]);
+            if let Some(title) = title {
+                labels.insert(NEW_WORKSPACE_TITLE_LABEL, title);
+            }
+            labels
         }
         _ => BTreeMap::new(),
     }

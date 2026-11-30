@@ -23,12 +23,14 @@ visibility), or droplets and App Platform cannot pull it without
 credentials.
 
 A tag can be pushed again; a digest cannot. To check an image by hand,
-verify its signature against the exact workflow that signs it, on `main`
-(the workflow's summary prints this for each image it publishes):
+verify its signature against the workflows that may sign it, on `main`:
+`relay-image.yml` in this repository today, or in `sheprd-labs/relay`
+once the relay moves there (the workflow's summary prints the exact
+identity for each image it publishes):
 
 ```sh
 cosign verify ghcr.io/sheprd-labs/sheprd-relay:latest \
-  --certificate-identity https://github.com/sheprd-labs/sheprd/.github/workflows/relay-image.yml@refs/heads/main \
+  --certificate-identity-regexp '^https://github\.com/sheprd-labs/(sheprd|relay)/\.github/workflows/relay-image\.yml@refs/heads/main$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   | jq -r '.[0].critical.image."docker-manifest-digest"'
 ```
@@ -106,8 +108,14 @@ boot, never runs a tag:
    the download matches the SHA-256 pinned for the droplet's architecture.
 2. It runs `cosign verify` on `ghcr.io/sheprd-labs/sheprd-relay:latest`,
    accepting only a keyless signature whose certificate names
-   `https://github.com/sheprd-labs/sheprd/.github/workflows/relay-image.yml@refs/heads/main`,
-   issued by `https://token.actions.githubusercontent.com`.
+   `relay-image.yml` on `main` in one of two repositories, and nothing
+   else (the pattern is anchored at both ends):
+   - `https://github.com/sheprd-labs/sheprd/.github/workflows/relay-image.yml@refs/heads/main`,
+     which publishes the image today;
+   - `https://github.com/sheprd-labs/relay/.github/workflows/relay-image.yml@refs/heads/main`,
+     where the relay is moving.
+
+   Either must be issued by `https://token.actions.githubusercontent.com`.
 3. It writes the digest that signature covers to `compose.env` as
    `RELAY_IMAGE=ghcr.io/sheprd-labs/sheprd-relay@sha256:…` and starts
    compose with it.
@@ -333,8 +341,43 @@ read from standard input. Paired phones learn the relay from the computer.
   refusals, live and read-only, when `RELAY_DASHBOARD_TOKEN` is set. Sign in
   with the token; three wrong tries block that address for 15 minutes.
 - `https://DOMAIN/healthz` answers `ok` for an uptime check.
+- Which build runs: `sheprd_relay_build_info` in `/metrics` names the commit
+  the image was built from (`curl -s 127.0.0.1:9090/metrics | grep
+  build_info` on the droplet), as do the dashboard's title and the
+  relay's first log line. `/v1/info` names only the major and minor
+  version, as anyone may read it.
 
-Logs hold no addresses, routes, or payloads.
+Busy dial refusals produce structured warnings with a reason and a
+process-local count at doubling milestones (1, 2, 4, 8, …). Reasons identify
+only which limit or listener state refused the dial; no address, key, route,
+session id, or payload is logged. The count resets when the relay restarts.
+
+### Investigating a temporary outage
+
+On the phone, open Settings > Relays and pull to refresh. Diagnostics keeps
+its last 64 checks locally across app launches, including failed checks after
+recovery. Expand Recent checks or use Share relay diagnostics while offline.
+The report includes the relay address, timestamp, elapsed time, HTTP status,
+and failure category (DNS, TLS, timeout, invalid relay info, or protocol
+version). It excludes response bodies, headers, and credentials. Clear
+diagnostics removes the saved history. Checks run when this screen opens or
+is refreshed; a successful `/v1/info` check does not test WebSocket dialing,
+the end-to-end tunnel, or whether a computer is listening.
+
+For the server side, collect both the relay and Caddy logs. A 502/503 can
+come from the reverse proxy even when the relay address is correct. On the
+droplet:
+
+```sh
+cd /opt/sheprd-relay
+docker compose --env-file compose.env ps
+docker compose --env-file compose.env logs --no-color --timestamps --since 48h --tail 1000 relay caddy
+```
+
+Use the timestamps from the phone report to select the incident window.
+These commands only read state; do not restart the service before collecting
+it. Phone diagnostics do not download operator logs or require the dashboard
+token. Sharing the report reveals the relay addresses it checked.
 
 ## Updating
 
@@ -347,6 +390,23 @@ to its digest only if the signature checks out (see "What a droplet runs").
 
 Run compose there only with `--env-file compose.env`, which holds the digest
 last verified; without it, compose falls back to `:latest`, unverified.
+
+### Droplets made before both signers were accepted
+
+A droplet keeps the `start.sh` its user data wrote at first boot, so one
+made before `sheprd-labs/relay` was accepted still names this repository
+alone, and would refuse images that repository publishes. Before the relay
+publishes from there, run this on each such droplet. It rewrites only that
+one flag, then updates as usual:
+
+```sh
+cat > /tmp/relay-identity.sed <<'EOF'
+s#--certificate-identity https://github.com/sheprd-labs/sheprd/.github/workflows/relay-image.yml@refs/heads/main #--certificate-identity-regexp '^https://github\\.com/sheprd-labs/(sheprd|relay)/\\.github/workflows/relay-image\\.yml@refs/heads/main$' #
+EOF
+sed -i -f /tmp/relay-identity.sed /opt/sheprd-relay/start.sh
+grep -c certificate-identity-regexp /opt/sheprd-relay/start.sh  # prints 1
+/opt/sheprd-relay/start.sh
+```
 
 Restarting drops open sessions. Computers listen again within seconds and
 clients reconnect; nothing is lost because nothing is stored.

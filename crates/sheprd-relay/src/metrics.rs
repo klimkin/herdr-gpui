@@ -1,34 +1,21 @@
 //! Counters for Prometheus and the dashboard. No metric carries a per-user
 //! label: no address, route, or session appears in a series.
+//!
+//! Every family is served under two names: `relay_*`, and the older
+//! `sheprd_relay_*`, a deprecated alias kept so existing scrapes and
+//! dashboards keep working ([`with_neutral_names`]).
 
+pub use crate::ops::metrics::Login;
+use crate::{
+    labels,
+    ops::metrics::{family, labelled, series, single},
+};
 use serde::Serialize;
 use std::{
     fmt::Write as _,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-
-/// Declares a label set once: the enum, its `ALL` list, and each label.
-macro_rules! labels {
-    ($(#[$meta:meta])* $name:ident { $($variant:ident => $label:literal,)+ }) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        pub enum $name { $($variant,)+ }
-
-        impl $name {
-            pub const ALL: &[Self] = &[$(Self::$variant,)+];
-
-            #[must_use]
-            pub const fn label(self) -> &'static str {
-                match self { $(Self::$variant => $label,)+ }
-            }
-
-            const fn index(self) -> usize {
-                self as usize
-            }
-        }
-    };
-}
 
 labels! {
     /// What a socket is for.
@@ -94,16 +81,6 @@ labels! {
         Budget => "budget",
         Session => "session",
         Total => "total",
-    }
-}
-
-labels! {
-    /// How a dashboard login went.
-    Login {
-        Blocked => "blocked",
-        Failed => "failed",
-        Limited => "limited",
-        Succeeded => "succeeded",
     }
 }
 
@@ -307,12 +284,13 @@ impl Metrics {
             &mut out,
             "sheprd_relay_build_info",
             "gauge",
-            "The relay's version.",
+            "The relay's version, and the commit it was built from.",
         );
         let _ = writeln!(
             out,
-            "sheprd_relay_build_info{{version=\"{}\"}} 1",
-            env!("CARGO_PKG_VERSION")
+            "sheprd_relay_build_info{{version=\"{}\",commit=\"{}\"}} 1",
+            env!("CARGO_PKG_VERSION"),
+            crate::commit().unwrap_or("unknown")
         );
         family(
             &mut out,
@@ -498,38 +476,25 @@ pub struct Totals {
     pub uptime_secs: u64,
 }
 
-fn labelled<L: Copy>(
-    all: &[L],
-    value: impl Fn(L) -> u64,
-    label: fn(L) -> &'static str,
-) -> Vec<(&'static str, u64)> {
-    all.iter()
-        .map(|item| (label(*item), value(*item)))
-        .collect()
-}
+/// The prefix families are rendered with, kept for existing scrapes.
+const LEGACY_PREFIX: &str = "sheprd_relay_";
+/// The prefix every family is also served under.
+const NEUTRAL_PREFIX: &str = "relay_";
 
-fn family(out: &mut String, name: &str, kind: &str, help: &str) {
-    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
-}
-
-fn single(out: &mut String, name: &str, kind: &str, help: &str, value: u64) {
-    family(out, name, kind, help);
-    let _ = writeln!(out, "{name} {value}");
-}
-
-#[allow(clippy::too_many_arguments)]
-fn series<L: Copy, V: std::fmt::Display>(
-    out: &mut String,
-    name: &str,
-    kind: &str,
-    help: &str,
-    key: &str,
-    all: &[L],
-    label: fn(L) -> &'static str,
-    value: impl Fn(L) -> V,
-) {
-    family(out, name, kind, help);
-    for item in all {
-        let _ = writeln!(out, "{name}{{{key}=\"{}\"}} {}", label(*item), value(*item));
+/// `legacy`, an exposition whose families start `sheprd_relay_`, followed
+/// by the same families named `relay_*`. Only metric names change: help
+/// texts, labels, and values are the same.
+#[must_use]
+pub fn with_neutral_names(legacy: &str) -> String {
+    let mut out = String::with_capacity(legacy.len() * 2);
+    out.push_str(legacy);
+    for line in legacy.lines() {
+        let renamed = ["# HELP ", "# TYPE ", ""].iter().find_map(|head| {
+            let name = line.strip_prefix(head)?.strip_prefix(LEGACY_PREFIX)?;
+            Some(format!("{head}{NEUTRAL_PREFIX}{name}"))
+        });
+        out.push_str(renamed.as_deref().unwrap_or(line));
+        out.push('\n');
     }
+    out
 }

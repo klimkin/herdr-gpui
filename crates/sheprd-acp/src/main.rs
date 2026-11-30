@@ -4,6 +4,7 @@
 mod agents;
 mod app;
 mod attach;
+mod briefs;
 mod claude;
 mod cli;
 mod codex;
@@ -13,18 +14,27 @@ mod files;
 mod harness;
 mod herdr;
 mod history;
+mod known;
+mod mcp;
 mod mirror;
+#[cfg(feature = "integration-test")]
+mod mockup;
+mod multiplex;
 mod observe;
 mod pi;
 mod pictures;
 mod process;
 mod project;
+mod pull_requests;
 mod relay;
 mod restore;
+mod resume;
 mod rpc;
 mod session;
 mod session_helpers;
 mod t3;
+mod thread_mcp;
+mod traces;
 mod tui;
 
 use std::process::ExitCode;
@@ -35,6 +45,10 @@ fn main() -> ExitCode {
     match cli::parse(std::env::args_os().skip(1)) {
         Ok(cli::Parsed::Help) => {
             print!("{}", cli::HELP);
+            #[cfg(feature = "integration-test")]
+            println!(
+                "\nTest chats:\n  sheprd-acp mockup FILE    Stream scripted replies from a JSON fixture (mockup --headless FILE for attach clients)"
+            );
             ExitCode::SUCCESS
         }
         Ok(cli::Parsed::Version) => {
@@ -58,6 +72,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Ok(cli::Parsed::Multiplex) => match multiplex::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("sheprd-acp: {error:#}");
+                ExitCode::FAILURE
+            }
+        },
         Ok(cli::Parsed::Restore(id)) => match restore::core::run(id) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -75,6 +96,20 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Ok(cli::Parsed::Traces(command)) => match traces::run(command) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("sheprd-acp: {error:#}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(cli::Parsed::ThreadMcp(id)) => match thread_mcp::run(id) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("sheprd-acp: {error:#}");
+                ExitCode::FAILURE
+            }
+        },
         Ok(cli::Parsed::Mirror(options)) => match mirror::run(options) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -96,6 +131,12 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        #[cfg(feature = "integration-test")]
+        Ok(cli::Parsed::Mockup { file, headless }) => {
+            mockup_result(mockup::launch(&file, headless))
+        }
+        #[cfg(feature = "integration-test")]
+        Ok(cli::Parsed::MockupServe(path)) => mockup_result(mockup::serve(&path)),
         Ok(cli::Parsed::Run(options)) => match app::run(options) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -106,6 +147,17 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("sheprd-acp: {error}\n\nRun `sheprd-acp --help` for usage.");
             ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(feature = "integration-test")]
+fn mockup_result(result: anyhow::Result<()>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("sheprd-acp mockup: {error:#}");
+            ExitCode::FAILURE
         }
     }
 }

@@ -2,10 +2,12 @@
 
 use crate::{
     Backend, Error, Options, Result,
+    attest::{AndroidVerifier, Verifier},
     credential::Issuer,
+    fcm::{FcmConfig, FcmSender},
     handle::Keyring,
     limit::Rates,
-    relay::Relay,
+    relay::{DualGateway, Relay},
     store::{Memory, Sqlite, Store},
     web::{self, Source},
 };
@@ -13,6 +15,7 @@ use crate::{
 use secrecy::SecretString;
 use secrecy::{ExposeSecret, SecretSlice};
 use sheprd_apns::{Config, Host, Sender, is_private, load_secret_key};
+use sheprd_relay::ops::auth::Account;
 use std::{
     fs,
     net::SocketAddr,
@@ -57,20 +60,48 @@ async fn postgres(_: &Options) -> Result<()> {
 }
 
 /// Everything the relay reads from its secrets directory, each checked as
-/// the relay uses it.
+/// the relay uses it. Supports APNs only, FCM only, or both together.
 pub(crate) struct Secrets {
+    android: Option<AndroidVerifier>,
+    attestations: Option<Verifier>,
+    /// The dashboard's and `/metrics`'s token, when the operator set one.
+    dashboard: Option<Account>,
     environment: Host,
+    gateway: DualGateway,
     issuer: Issuer,
     keys: Keyring,
-    sender: Sender,
+    platforms: &'static str,
 }
 
 impl Secrets {
     pub(crate) fn load(dir: &Path) -> Result<Self> {
-        let config = Config::load(dir)?.ok_or_else(|| Error::NoApnsConfig {
-            path: dir.to_owned(),
-        })?;
-        let environment = config.host;
+        let apns_config = Config::load(dir)?;
+        let fcm_config = FcmConfig::load(dir)?;
+        let (environment, platforms) = match (&apns_config, &fcm_config) {
+            (Some(apns), Some(fcm)) => {
+                if apns.host != fcm.host {
+                    return Err(Error::EnvironmentMismatch);
+                }
+                (apns.host, "apns+fcm")
+            }
+            (Some(apns), None) => (apns.host, "apns"),
+            (None, Some(fcm)) => (fcm.host, "fcm"),
+            (None, None) => {
+                return Err(Error::NoApnsConfig {
+                    path: dir.to_owned(),
+                });
+            }
+        };
+        // The app App Attest names: the APNs topic is its bundle id.
+        let attestations = apns_config
+            .as_ref()
+            .map(|config| Verifier::apple(&format!("{}.{}", config.team_id, config.topic)));
+        let android = fcm_config.as_ref().map(FcmConfig::verifier);
+        let apns_sender = apns_config.map(Sender::new).transpose()?;
+        let fcm_sender = fcm_config
+            .map(|config| FcmSender::new(config.service_account))
+            .transpose()?;
+
         let previous = dir.join("relay-key-previous.pem");
         let keys = Keyring::new(
             load_secret_key(&dir.join("relay-key.pem"))?,
@@ -83,28 +114,38 @@ impl Secrets {
         let issuer = Issuer::new(read_secret(&secret)?.expose_secret())
             .ok_or(Error::SecretSize { path: secret })?;
         Ok(Self {
+            android,
+            attestations,
+            dashboard: read_dashboard_token(&dir.join("dashboard-token"))?,
             environment,
+            gateway: DualGateway::new(apns_sender, fcm_sender),
             issuer,
             keys,
-            sender: Sender::new(config)?,
+            platforms,
         })
     }
 }
 
 async fn run(options: &Options, store: impl Store) -> Result<()> {
     let Secrets {
+        android,
+        attestations,
+        dashboard,
         environment,
+        gateway,
         issuer,
         keys,
-        sender,
+        platforms,
     } = Secrets::load(&options.secrets)?;
-    let relay = Relay::new(
-        sender,
+    let relay = Relay::with_verifiers(
+        gateway,
         environment,
         issuer,
         keys,
         store.clone(),
         Rates::default(),
+        attestations,
+        android,
     );
     let source = if options.behind_proxy {
         Source::Proxy
@@ -118,10 +159,20 @@ async fn run(options: &Options, store: impl Store) -> Result<()> {
             address: options.listen,
             source,
         })?;
-    tracing::info!(address = %options.listen, host = environment.name(), "the relay is listening");
+    if dashboard.is_some() {
+        tracing::info!("the dashboard is at /dashboard, and /metrics takes its token");
+    } else {
+        tracing::info!("the dashboard and /metrics are off: add dashboard-token to the secrets");
+    }
+    tracing::info!(
+        address = %options.listen,
+        host = environment.name(),
+        platforms,
+        "the relay is listening"
+    );
     axum::serve(
         listener,
-        web::router(relay, source).into_make_service_with_connect_info::<SocketAddr>(),
+        web::router(relay, source, dashboard).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(stopped())
     .await
@@ -158,6 +209,20 @@ pub(crate) fn read_secret(path: &Path) -> Result<SecretSlice<u8>> {
         .filter(|bytes| bytes.len() >= MIN_SECRET)
         .map(SecretSlice::from)
         .ok_or_else(|| Error::SecretSize { path: owned() })
+}
+
+/// The dashboard's account, from the token at `path`, or `None` when there
+/// is no file: the dashboard is optional. A file others can read, or a
+/// short token, is refused.
+pub(crate) fn read_dashboard_token(path: &Path) -> Result<Option<Account>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = read_private(path)?;
+    let token = std::str::from_utf8(bytes.expose_secret()).map_err(|_| Error::NotText {
+        path: path.to_owned(),
+    })?;
+    Ok(Some(Account::new(token.trim())?))
 }
 
 async fn purge(store: impl Store) {

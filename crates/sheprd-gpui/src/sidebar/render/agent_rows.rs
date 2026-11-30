@@ -9,10 +9,52 @@ use crate::{
         agents::status_text,
         cell::{AgentRow, Cell, RowContext, RowData, layout_for},
         layout::SidebarLook,
-        line_height, tokens, wash,
+        line_height, tokens,
     },
 };
 use gpui::{prelude::*, *};
+
+#[cfg(test)]
+mod tests;
+
+/// What goes above an agent row as the list passes from favorites to the
+/// rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::sidebar) enum Mark {
+    /// Over the first favorite.
+    Heading,
+    /// Under the last favorite, over the first other agent.
+    Rule,
+}
+
+/// Where the list stands among favorites, so each mark is painted once.
+#[derive(Debug, Default)]
+pub(in crate::sidebar) struct Favorites {
+    started: bool,
+    in_favorites: bool,
+    marks: usize,
+}
+
+impl Favorites {
+    /// The mark above the next row, which is a favorite or not.
+    pub(in crate::sidebar) fn next(&mut self, favorite: bool) -> Option<Mark> {
+        let first = !self.started;
+        self.started = true;
+        let mark = match (first, self.in_favorites, favorite) {
+            (true, _, true) => Some(Mark::Heading),
+            (false, true, false) => Some(Mark::Rule),
+            _ => None,
+        };
+        self.in_favorites = favorite;
+        self.marks += usize::from(mark.is_some());
+        mark
+    }
+
+    /// The marks painted since last asked.
+    fn take_marks(&mut self) -> usize {
+        std::mem::take(&mut self.marks)
+    }
+}
 
 impl SheprdWindow {
     /// Appends a row for each agent `panel_agents` lists, in that order, and
@@ -32,6 +74,11 @@ impl SheprdWindow {
         let multi = self.endpoints.len() > 1;
         let mut count = 0;
         let mut focused = None;
+        // Favorites come first (`favorites_first`): a heading over them and
+        // a rule under them. Both count as rows, as the reveal scrolls to a
+        // row by its place among the list's children.
+        let mut favorites = Favorites::default();
+        let host_mark = self.sidebar_host_marks();
         for (index, agent) in self.panel_agents() {
             let Some(endpoint) = self.endpoints.get(index) else {
                 continue;
@@ -46,18 +93,19 @@ impl SheprdWindow {
                 // Agents list under their own heading, not under a host, but
                 // each carries its host's colour.
                 nest: 0.,
-                mark: wash::HostMark::resolve(
-                    &self.config.sidebar_style,
-                    &endpoint.label,
-                    selected,
-                    theme,
-                ),
+                mark: host_mark(endpoint, selected),
                 host: (multi && endpoint.id != crate::endpoint::LOCAL)
                     .then_some(endpoint.label.as_str()),
             };
             let Some(lines) = self.configured_agent_lines(&agent, row_cx.host) else {
                 continue;
             };
+            match favorites.next(self.favorite_agent(index, &agent)) {
+                Some(Mark::Heading) => list = list.child(self.favorites_heading(look)),
+                Some(Mark::Rule) => list = list.child(self.favorites_rule()),
+                None => {}
+            }
+            count += favorites.take_marks();
             if selected && agent.focused() {
                 focused = Some(count);
             }
@@ -152,6 +200,22 @@ impl SheprdWindow {
             spoken
         };
         let focused = selected && agent.focused();
+        let star = self.agent_star(index, &agent, cx);
+        let unread = self.unread_dot(index, &agent, cx);
+        let draft = self.draft_pencil(index, &agent, unread.is_some());
+        // The text ends before the pencil rather than running under it.
+        let narrowed;
+        let row_cx = match draft {
+            Some(_) => {
+                narrowed = RowContext {
+                    width: row_cx.width
+                        - crate::sidebar::agents::drafted::draft_reserve(unread.is_some()),
+                    ..*row_cx
+                };
+                &narrowed
+            }
+            None => row_cx,
+        };
         Cell::new(
             rows,
             RowData::Agent(AgentRow {
@@ -174,6 +238,9 @@ impl SheprdWindow {
         .selected(focused)
         .highlighted(menu_open)
         .row()
+        .when_some(star, |row, star| row.relative().child(star))
+        .when_some(unread, |row, dot| row.relative().child(dot))
+        .when_some(draft, |row, pencil| row.relative().child(pencil))
         .when(gap > 0., |row| row.mt(px(gap)))
         .id(SharedString::from(format!("agent-{endpoint_id}-{id}")))
         .role(Role::ListItem)

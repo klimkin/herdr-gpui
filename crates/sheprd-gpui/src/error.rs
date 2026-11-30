@@ -16,6 +16,8 @@ pub enum Error {
         source: io::Error,
     },
     #[error(transparent)]
+    AgentInteractions(#[from] crate::agent_interactions::error::Error),
+    #[error(transparent)]
     Automations(#[from] crate::automations::Error),
     #[error(transparent)]
     Backdrop(#[from] crate::backdrop::Error),
@@ -33,6 +35,10 @@ pub enum Error {
     Caffeine(#[from] crate::caffeine::Error),
     #[error(transparent)]
     Chat(#[from] crate::chat::Error),
+    #[error(transparent)]
+    ChatBrief(#[from] crate::control::brief::Error),
+    #[error(transparent)]
+    ChatPullRequests(#[from] crate::chat::pull_requests::Error),
     #[error("{source}; removing {}: {cleanup}", path.display())]
     Cleanup {
         #[source]
@@ -172,6 +178,8 @@ pub enum Error {
     LinkedFileMissing { path: PathBuf },
     #[error(transparent)]
     LinkHandlers(#[from] crate::link_handlers::Error),
+    #[error(transparent)]
+    LinkInput(#[from] crate::control::link_input::Error),
     #[error("This link names a file on another computer, {host}. It is not opened from here.")]
     LinkOnAnotherHost { host: String },
     #[error(transparent)]
@@ -198,8 +206,13 @@ pub enum Error {
         #[source]
         source: io::Error,
     },
+    #[error(transparent)]
+    Machine(#[from] crate::machine::Error),
     #[error("This link's address is not valid, so it opens nothing.")]
     MalformedLink,
+    #[cfg(feature = "mcp")]
+    #[error(transparent)]
+    Mcp(#[from] crate::mcp::Error),
     #[error("Reopen the deletion dialog.")]
     MissingDeletion,
     #[error("HOME is not set")]
@@ -208,6 +221,8 @@ pub enum Error {
     MissingStateRoot,
     #[error(transparent)]
     Mods(#[from] crate::mods::Error),
+    #[error(transparent)]
+    Naming(#[from] crate::naming::Error),
     #[error(transparent)]
     Nearby(#[from] crate::remote::nearby::Error),
     #[error("No current daemon snapshot.")]
@@ -359,6 +374,8 @@ pub enum Error {
     #[cfg(any(target_os = "macos", windows))]
     #[error("Could not reach the native window for the page: {0}")]
     WindowHandle(#[from] WindowHandleError),
+    #[error(transparent)]
+    WindowsHost(#[from] crate::windows_host::Error),
     #[error("Checkout changed. Dismiss and reopen the menu.")]
     WorkspaceCheckoutChanged,
     #[error("Workspace group changed. Dismiss and review the group again.")]

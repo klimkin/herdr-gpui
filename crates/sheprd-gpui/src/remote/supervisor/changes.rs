@@ -43,6 +43,37 @@ pub(crate) struct Changes {
 }
 
 impl Supervisor {
+    pub(super) fn poll_voice(cx: &mut App) {
+        let executor = cx.background_executor().clone();
+        let supervisor = cx.global_mut::<Self>();
+        if supervisor.voice_polling
+            || !matches!(&supervisor.health, Health::Running(status) if status.voice_asks > 0)
+        {
+            return;
+        }
+        let Some(address) = supervisor.address.clone() else {
+            return;
+        };
+        let send = supervisor.send;
+        supervisor.voice_polling = true;
+        let job = executor.spawn(async move {
+            let Ok(Response::VoiceAsks { asks }) = send(&address, &Request::VoiceAsks) else {
+                return;
+            };
+            for ask in asks {
+                let answer = crate::voice::accounts()
+                    .ok()
+                    .and_then(|store| store.exchange(ask.offer).ok());
+                let _ = send(&address, &Request::VoiceAnswer { id: ask.id, answer });
+            }
+        });
+        cx.spawn(async move |cx| {
+            job.await;
+            cx.update(|cx| cx.global_mut::<Self>().voice_polling = false);
+        })
+        .detach();
+    }
+
     /// Whether remote control is on, so phones may start work here.
     pub(crate) fn enabled(cx: &App) -> bool {
         cx.try_global::<Self>()
@@ -158,6 +189,15 @@ fn change_layout(cx: &mut App, ask: &layout::Ask) -> Option<layout::Answer> {
     if !ask.valid() {
         return Some(layout::Answer::Failed(layout::Failure::Refused));
     }
+    if let layout::Op::HerdrWorkspaceClosing {
+        workspace,
+        target,
+        cancel,
+    } = &ask.op
+    {
+        mark_phone_herdr_close(cx, workspace, target, *cancel);
+        return Some(layout::Answer::Done);
+    }
     for window in MainWindow::all(cx) {
         let made = window.update(cx, |this, window, cx| this.phone_layout(ask, window, cx));
         if let Ok(Some(answer)) = made {
@@ -165,6 +205,50 @@ fn change_layout(cx: &mut App, ask: &layout::Ask) -> Option<layout::Answer> {
         }
     }
     Some(layout::Answer::Failed(layout::Failure::Gone))
+}
+
+/// Records or clears a phone-initiated Herdr 1 workspace close or worktree
+/// removal on the global tab store for the exact owning Herdr 1 target so its
+/// disappearance tears down Herdr 2 tabs without affecting unrelated endpoints.
+fn mark_phone_herdr_close(
+    cx: &mut App,
+    workspace: &str,
+    target: &layout::HerdrCloseTarget,
+    cancel: bool,
+) {
+    let mut targets = Vec::new();
+    match target {
+        layout::HerdrCloseTarget::Local { scope } => {
+            if let Some(path) = scope.strip_prefix("local:").filter(|path| !path.is_empty()) {
+                targets.push(crate::browser::Scope::local(Path::new(path)));
+            }
+        }
+        layout::HerdrCloseTarget::Wsl { distro, session } => {
+            for window in MainWindow::all(cx) {
+                if let Ok(found) =
+                    window.read_with(cx, |this, _| this.wsl_herdr_scopes(distro, session))
+                {
+                    for found in found {
+                        if !targets.contains(&found) {
+                            targets.push(found);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    crate::browser::Store::update(cx, |store| {
+        for target in &targets {
+            if cancel {
+                store.unmark_closing_herdr_workspace(target, workspace);
+            } else {
+                store.mark_closing_herdr_workspaces(target, &[workspace.to_owned()]);
+            }
+        }
+    });
 }
 
 /// Works out one answer and hands it to the daemon. Blocking.

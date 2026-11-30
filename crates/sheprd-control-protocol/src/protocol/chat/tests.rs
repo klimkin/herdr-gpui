@@ -42,6 +42,8 @@ fn chat_replies_round_trip() {
     for reply in [
         Reply::Chats {
             chats: vec![ChatInfo {
+                backend: None,
+                service: None,
                 pane_id: "w1:p1".into(),
                 agent: "Claude".into(),
                 status: "working".into(),
@@ -59,6 +61,10 @@ fn chat_replies_round_trip() {
             pane_id: "w1:p1".into(),
             shown: false,
         },
+        Reply::Voice {
+            pane_id: "w1:p1".into(),
+            on: true,
+        },
     ] {
         let response = Response::Chat { reply };
         let text = serde_json::to_string(&response).unwrap();
@@ -71,8 +77,9 @@ fn chat_new_has_a_stable_wire_form() {
     let request = Request::Chat(Call {
         caller: Caller::default(),
         op: ChatOp::New {
-            agent: "claude".into(),
+            agent: Some("claude".into()),
             pane: None,
+            prompt: None,
         },
     });
     let text = serde_json::to_string(&request).unwrap();
@@ -81,6 +88,16 @@ fn chat_new_has_a_stable_wire_form() {
         "{text}"
     );
     assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+    // No agent: the caller's chat's own.
+    let like = serde_json::from_str::<ChatOp>(r#"{"op":"new","pane":"w1:p2"}"#).unwrap();
+    assert_eq!(
+        like,
+        ChatOp::New {
+            agent: None,
+            pane: Some("w1:p2".into()),
+            prompt: None,
+        }
+    );
     let started = Response::Chat {
         reply: Reply::Started {
             agent: "claude".into(),
@@ -106,4 +123,28 @@ fn chat_convert_has_a_stable_wire_form() {
     assert_eq!(serde_json::from_str::<Reply>(&text).unwrap(), reply);
 }
 
+mod brief;
 mod shortcuts;
+
+#[test]
+fn chat_voice_has_a_stable_wire_form() {
+    let request = Request::Chat(Call {
+        caller: Caller::default(),
+        op: ChatOp::Voice {
+            switch: Switch::On,
+            pane: Some("core:t7".into()),
+        },
+    });
+    let text = serde_json::to_string(&request).unwrap();
+    assert_eq!(
+        text,
+        r#"{"method":"chat","caller":{"pane_id":null,"workspace_id":null,"daemon_socket":null},"op":{"op":"voice","switch":"on","pane":"core:t7"}}"#
+    );
+    assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+    let reply = serde_json::to_string(&Reply::Voice {
+        pane_id: "core:t7".into(),
+        on: false,
+    })
+    .unwrap();
+    assert_eq!(reply, r#"{"kind":"voice","pane_id":"core:t7","on":false}"#);
+}

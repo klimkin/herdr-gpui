@@ -111,7 +111,7 @@ Add `-rounded` to `normal`, `compact`, or `comfortable` for inset rows with roun
 layout = "compact"
 ```
 
-Settings > Sidebar also covers spacing sliders, **Show agents**, **Show search**, **Show repository icons**, **Show device icons**, the device footer, and a color per host (`[sidebar.hosts]`).
+Settings > Sidebar also covers spacing sliders, **Show agents**, **Show search**, **Show repository icons**, **Show device icons**, the device footer, and a color per host (`[sidebar.hosts]`). Host colors appear when the current device scope includes at least two enabled hosts. With one enabled host, its worktrees use the sidebar background.
 
 ### Status indicators
 
@@ -174,4 +174,4 @@ Plugin actions bound in Herdr's config with `[[keys.command]] type = "plugin_act
 
 The `language` setting is `system` (the default, following the OS's preferred languages) or a language tag such as `fr-CA`. **Settings > General > Language** picks it, and `sheprd language set TAG` writes it.
 
-> **Note.** Only English ships so far, so any other language shows English. Terminal output, names, and what the daemon reports never change with it.
+With **System** selected, a Simplified Chinese system preference shows the available Simplified Chinese translations, and a Japanese one shows the Japanese translations, which cover Settings so far. Untranslated text falls back to English. Terminal output, names, and what the daemon reports never change with it.

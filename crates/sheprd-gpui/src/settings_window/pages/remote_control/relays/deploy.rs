@@ -11,7 +11,7 @@ use crate::{
     i18n::fl,
 };
 use gpui::{prelude::*, *};
-use sheprd_relay::directory::DEPLOY_URL;
+use sheprd_relay_directory::DEPLOY_URL;
 
 /// The button that opens the deploy page: filled in the empty state, where
 /// it is the way to start, plain beside a list that already has a relay.
@@ -133,7 +133,7 @@ impl SettingsWindow {
     }
 
     /// Under the Add row, once a relay is listed.
-    pub(super) fn relay_deploy_row(&self) -> impl IntoElement {
+    pub(super) fn relay_deploy_row(&self) -> ui::Row {
         let theme = &self.theme;
         ui::row(theme, "remote-relay-deploy-row", fl!("relay-deploy-row"))
             .description(fl!("relay-deploy-row-note"))

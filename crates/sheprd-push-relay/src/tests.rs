@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::{
+    FcmToken,
+    attest::Verifier,
     credential::{DeviceId, Issuer},
     handle::{Keyring, key_id},
     limit::{Rate, Rates},
@@ -17,13 +19,24 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod attest;
+mod attest_chain;
+mod attest_relay;
+mod challenge;
 mod check;
+mod counters;
 mod credential;
+mod dashboard;
+mod devices;
+mod fcm;
 mod handle;
+mod handle_fixture;
 mod limit;
 mod options;
 mod relay;
 mod serve;
+mod shared;
+mod sqlite_concurrency;
 mod store;
 mod web;
 
@@ -33,6 +46,8 @@ const NOW_S: u64 = 1_790_000_000;
 const NOW_MS: u64 = NOW_S * 1000;
 const PHONE: DeviceId = [1; 16];
 const OTHER_PHONE: DeviceId = [2; 16];
+/// The app attestations in the tests are for.
+const APP_ID: &str = "ABCDE12345.so.pen.herdr.remote";
 const PAYLOAD: &str = r#"{"aps":{"content-available":1},"sealed":"bm90aGluZyB0byBzZWU"}"#;
 
 fn relay_key() -> SecretKey {
@@ -88,11 +103,13 @@ fn request(handle: String, push_type: PushType) -> PushRequest {
     }
 }
 
-/// Stands in for APNs: records pushes, and answers from a script, then with
-/// success.
+/// Stands in for APNs and FCM: records pushes, and answers from a script, then
+/// with success.
 #[derive(Clone, Default)]
 struct Apple {
     answers: Arc<Mutex<VecDeque<sheprd_apns::Result<Outcome>>>>,
+    fcm_answers: Arc<Mutex<VecDeque<crate::fcm::Result<Outcome>>>>,
+    fcm_sent: Arc<Mutex<Vec<(FcmToken, Push)>>>,
     sent: Arc<Mutex<Vec<(DeviceToken, Push)>>>,
 }
 
@@ -101,8 +118,16 @@ impl Apple {
         self.answers.lock().unwrap().push_back(answer);
     }
 
+    fn answer_fcm(&self, answer: crate::fcm::Result<Outcome>) {
+        self.fcm_answers.lock().unwrap().push_back(answer);
+    }
+
     fn sent(&self) -> Vec<(DeviceToken, Push)> {
         self.sent.lock().unwrap().clone()
+    }
+
+    fn fcm_sent(&self) -> Vec<(FcmToken, Push)> {
+        self.fcm_sent.lock().unwrap().clone()
     }
 }
 
@@ -123,6 +148,23 @@ impl Gateway for Apple {
             .pop_front()
             .unwrap_or(Ok(Outcome::Delivered))
     }
+
+    async fn post_fcm(
+        &self,
+        token: &FcmToken,
+        push: &Push,
+        _now_s: u64,
+    ) -> crate::fcm::Result<Outcome> {
+        self.fcm_sent
+            .lock()
+            .unwrap()
+            .push((token.clone(), push.clone()));
+        self.fcm_answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Ok(Outcome::Delivered))
+    }
 }
 
 /// A relay on a mock APNs.
@@ -133,15 +175,21 @@ struct Fixture {
 }
 
 fn fixture_with(rates: Rates) -> Fixture {
+    fixture_attesting(rates, Host::Production, Verifier::apple(APP_ID))
+}
+
+/// A relay for `environment` whose attestations chain to `verifier`'s root.
+fn fixture_attesting(rates: Rates, environment: Host, verifier: Verifier) -> Fixture {
     let store = Memory::default();
     let apple = Apple::default();
     let relay = Relay::new(
         apple.clone(),
-        Host::Production,
+        environment,
         issuer(),
         Keyring::new(relay_key(), None),
         store.clone(),
         rates,
+        verifier,
     );
     Fixture {
         apple,

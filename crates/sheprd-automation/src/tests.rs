@@ -7,6 +7,7 @@ mod budgets;
 mod declare;
 mod next;
 mod plan;
+mod samples;
 mod sandbox;
 mod schedule;
 mod steps;
@@ -14,9 +15,9 @@ mod tokens;
 mod walker;
 
 const CAPS: &str =
-    "herdr.caps { agents_per_run = 2, tokens_per_day = 2_000_000, wall_time = \"3h\" }\n";
+    "sheprd.caps { agents_per_run = 2, tokens_per_day = 2_000_000, wall_time = \"3h\" }\n";
 
-/// `body` after a valid `herdr.caps` line.
+/// `body` after a valid `sheprd.caps` line.
 fn source(body: &str) -> Source {
     Source::new("test", format!("{CAPS}{body}"))
 }
